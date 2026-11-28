@@ -1,11 +1,13 @@
 """
 trade_sync.py — reports the trading engine's trades to Firestore so the website's
-"Recent Trade History" card updates live.
+"Recent Trade History" card updates live, and keeps the martingale state between runs.
 
   bot_trades/{contract_id}   one document per trade: written when the trade OPENS,
                              updated when it CLOSES (profit, result)
+  bot_state/martingale       the loss streak per symbol, so a new run (GitHub Actions)
+                             continues the stake ladder instead of starting at the base stake
 
-Reporting only: it never places, changes or closes a trade. All network work runs on a
+Reporting and state only: it never places, changes or closes a trade. All network work runs on a
 background thread, so trading is never slowed down. If the key or the network is missing,
 the bot keeps trading normally and this module just logs a warning.
 
@@ -37,6 +39,8 @@ _stop = threading.Event()
 _q = queue.Queue(maxsize=500)
 _closed = set()          # contract ids already reported closed (stops a late "open" overwriting)
 _opened_at = {}          # contract id -> ISO time the trade opened
+
+MARTINGALE_DOC = "bot_state/martingale"
 
 
 def _log(msg):
@@ -71,15 +75,19 @@ def _exit_type(reason):
     return "Closed"
 
 
-def _commit(fields, contract_id):
+def _commit(fields, doc_path):
     body = {"writes": [{
-        "update": {"name": f"projects/{_pid}/databases/(default)/documents/bot_trades/{contract_id}",
+        "update": {"name": f"projects/{_pid}/databases/(default)/documents/{doc_path}",
                    "fields": fields},
         "updateMask": {"fieldPaths": list(fields.keys())},
     }]}
     r = _session.post(f"{_base}:commit", json=body, timeout=20)
     if r.status_code != 200:
         raise RuntimeError(f"Firestore {r.status_code}: {r.text[:200]}")
+
+
+def is_enabled():
+    return _enabled
 
 
 def init():
@@ -123,7 +131,7 @@ def trade_opened(contract_id, symbol, market, direction, stake, multiplier):
         "direction": _S(direction), "stake": _D(stake), "multiplier": _I(multiplier or 1),
         "platform": _S("Deriv"), "status": _S("open"), "openedAt": _T(_opened_at[cid]),
     }
-    _enqueue(("open", cid, fields, 0))
+    _enqueue(("open", f"bot_trades/{cid}", fields, 0))
 
 
 def trade_closed(contract_id, symbol, market, direction, stake, profit, reason, multiplier=1):
@@ -141,7 +149,35 @@ def trade_closed(contract_id, symbol, market, direction, stake, profit, reason, 
     if cid in _opened_at:
         fields["openedAt"] = _T(_opened_at[cid])
     _closed.add(cid)
-    _enqueue(("close", cid, fields, 0))
+    _enqueue(("close", f"bot_trades/{cid}", fields, 0))
+
+
+def save_martingale(losses):
+    """Queue the loss streak per symbol, e.g. {"R_10": 2, "JD25": 0}, so the next run continues the ladder."""
+    if not _enabled:
+        return
+    fields = {
+        "losses": {"mapValue": {"fields": {s: _I(n) for s, n in losses.items()}}},
+        "updatedAt": _T(_now_iso()),
+    }
+    _enqueue(("state", MARTINGALE_DOC, fields, 0))
+
+
+def load_martingale():
+    """Returns {symbol: losses} from the last run, {} if nothing is saved yet, or None if Firebase is not available."""
+    if not _enabled:
+        return None
+    try:
+        r = _session.get(f"{_base}/{MARTINGALE_DOC}", timeout=20)
+        if r.status_code == 404:
+            return {}
+        if r.status_code != 200:
+            raise RuntimeError(f"Firestore {r.status_code}: {r.text[:150]}")
+        mv = r.json().get("fields", {}).get("losses", {}).get("mapValue", {}).get("fields", {})
+        return {s: int(v.get("integerValue", 0)) for s, v in mv.items()}
+    except Exception as e:
+        _log(f"could not read the saved martingale state: {e}")
+        return None
 
 
 def shutdown():
@@ -157,21 +193,21 @@ def _enqueue(item):
     try:
         _q.put_nowait(item)
     except queue.Full:
-        _log("queue full — dropped a trade update")
+        _log("queue full — dropped a write")
 
 
 def _worker():
     while not (_stop.is_set() and _q.empty()):
         try:
-            kind, cid, fields, attempt = _q.get(timeout=1)
+            kind, key, fields, attempt = _q.get(timeout=1)
         except queue.Empty:
             continue
-        if kind == "open" and cid in _closed:
+        if kind == "open" and key.split("/")[-1] in _closed:
             continue                      # the close already carries everything
         try:
-            _commit(fields, cid)
+            _commit(fields, key)
         except Exception as e:
-            _log(f"write failed ({kind} {cid}): {e}")
+            _log(f"write failed ({kind} {key}): {e}")
             if attempt < 6:
                 time.sleep(5)
-                _enqueue((kind, cid, fields, attempt + 1))
+                _enqueue((kind, key, fields, attempt + 1))

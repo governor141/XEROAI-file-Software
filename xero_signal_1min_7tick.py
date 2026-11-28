@@ -1191,8 +1191,12 @@ def _write_diag(symbol, sd, c, ts, o, kinds, last_dir_before, active_before, his
 # ============================================================
 
 def _emit(symbol, sd, kind, c, ts, note, historical, vals):
-    if TRADING_ENABLED and not historical and symbol.endswith(T5) and kind in ('BUY', 'SELL'):
-        trade_signal(symbol[:-len(T5)], kind)     # place the trade (MULTUP on BUY, MULTDOWN on SELL)
+    if TRADING_ENABLED and not historical and symbol.endswith(T5):
+        if kind in ('BUY', 'SELL'):
+            # not traded yet: it is placed only if this candle CLOSES still showing the signal (see _confirm_entry)
+            sd['entry_candidate'] = {'open_time': c['open_time'], 'kind': kind, 'ts': ts}
+        elif kind.startswith(('EXIT', 'INVALID')):
+            _strategy_exit(symbol[:-len(T5)], kind)
     note = note + _dual_on_event(symbol, kind, ts, c, vals, historical)     # dual time frame bookkeeping (adds a short tag to tick-series signals)
     ev = {
         'ts': ts, 'symbol': symbol, 'kind': kind, 'close': c['close'],
@@ -1714,6 +1718,8 @@ def _live_eval(symbol, sd, c):
             else:
                 _remember_fired(sd, fire_now, last['open_time'])
     kinds = _signal_update(symbol, sd, c, ts, fire_now, last['cross'], False, last['vals'])
+    if symbol.endswith(T5):
+        _confirm_entry(symbol, sd, c, last)
     _write_candle_csv(symbol, c, ts, last['vals'], kinds, False)
     _write_diag(symbol, sd, c, ts, last, kinds, ld, ac, False)
     sd['live_candles'] += 1
@@ -2471,6 +2477,8 @@ def start_ws():
     threading.Thread(target=_diag_loop, daemon=True).start()
     if TRADING_ENABLED:
         threading.Thread(target=_trade_worker, daemon=True).start()
+        threading.Thread(target=_trade_keeper, daemon=True).start()
+        threading.Thread(target=_pending_watchdog, daemon=True).start()
         print(f"[{get_ts()}] TRADING ON - DEMO account - stake {BASE_STAKE}, x{TRADE_MULTIPLIER} after a loss, TP {TAKE_PROFIT}, SL {STOP_LOSS}, max {MAX_OPEN_TRADES} open, "
               f"reset after {TRADE_MAX_LOSSES} losses, MULTUP/MULTDOWN with the per-symbol multiplier")
 
@@ -3098,6 +3106,7 @@ STOP_LOSS             = 0.40      # close the trade early when it is down this m
 MAX_OPEN_TRADES       = 10        # at most this many trades open at the same time, across all symbols
 TRADE_MULTIPLIER      = 2
 TRADE_MAX_LOSSES      = 5
+MAX_STAKE             = 7       # the martingale stake never goes above this (ladder: 1, 2, 4, 7, 7, ...)
 SYMBOL_MULTIPLIER    = {                            # multiplier used for each symbol (MULTUP / MULTDOWN)
     "R_10":    2000,
     "R_25":    800,
@@ -3137,23 +3146,37 @@ except Exception as _e:
     trade_sync = None
     print(f"[trades] trade_sync not loaded: {_e}")
 
-_trade_queue   = queue.Queue()
-_trade_lock    = threading.Lock()
-_trade_state   = {}      # symbol -> {'losses': int, 'open': bool}
-_trade_pending = {}      # req_id -> (symbol, direction, stake)
-_contract_sym  = {}      # contract_id -> symbol (open contracts)
-_contract_info = {}      # contract_id -> {'direction', 'stake', 'mult'}  (for the website)
-_close_why     = {}      # contract_id -> why the script closed it (TAKE PROFIT / STOP LOSS)
-_closing       = set()  # contract_ids we already asked Deriv to sell (take profit / stop loss)
-_trade_conn    = {'ws': None, 'ok': False, 'req': 0}
+# ---- trading engine: safety settings ----
+PENDING_TIMEOUT_SECONDS = 30     # a buy with no reply after this long is checked on the portfolio, then its symbol is released
+TIMED_OUT_HOLD_SECONDS  = 60     # a timed-out buy keeps its symbol blocked this long (a slow reply must not cause a second order)
+SIGNAL_EXPIRE_SECONDS   = 20     # a queued entry older than this is dropped (about one 7-tick candle)
+TRADE_PING_SECONDS      = 30     # application ping on the trading socket (Deriv asks for one every 30-60 s)
+TRADE_IDLE_SECONDS      = 90     # no message from the trading socket for this long = dead, reconnect
+CLOSE_ON_EXIT           = False  # False: EXIT / INVALID are logged and the open trade keeps its take profit / stop loss.
+                                 # True : an EXIT closes the open trade on that symbol at market.
+
+_trade_queue        = queue.Queue()
+_trade_lock         = threading.Lock()      # guards sending on the trading socket and the request counter
+_trade_connect_lock = threading.Lock()
+_trade_state        = {}                    # symbol -> {'losses': int}   (martingale streak)
+_trade_pending      = {}                    # req_id -> (sym, direction, stake, base, tries, born)  buy sent, no reply yet
+_pending_t          = {}                    # req_id -> time the buy was sent
+_timed_out          = {}                    # req_id -> ((sym, direction, stake, base, tries, born), time it timed out)
+_contract_sym       = {}                    # contract_id -> symbol (open contracts)
+_contract_info      = {}                    # contract_id -> {'direction', 'stake', 'mult'}
+_close_why          = {}                    # contract_id -> why the script closed it
+_closing            = set()                 # contract_ids we already asked Deriv to sell
+_trade_conn         = {'ws': None, 'ok': False, 'req': 0, 'last_msg': 0.0, 'retry_at': 0.0}
+_waiting            = []                    # entries waiting to be placed: [base, direction, tries, last_reason, born]
+_waiting_lock       = threading.Lock()
 
 
 def _tstate(sym):
-    return _trade_state.setdefault(sym, {'losses': 0, 'open': False})
+    return _trade_state.setdefault(sym, {'losses': 0})
 
 
 def _next_stake(sym):
-    return round(BASE_STAKE * (TRADE_MULTIPLIER ** _tstate(sym)['losses']), 2)
+    return round(min(MAX_STAKE, BASE_STAKE * (TRADE_MULTIPLIER ** _tstate(sym)['losses'])), 2)
 
 
 def _next_req():
@@ -3170,14 +3193,45 @@ def _trade_send(obj):
         ws.send(json.dumps(obj))
 
 
-_waiting      = []                 # signals waiting to be placed: [base, direction, retries, last_reason]
-_waiting_lock = threading.Lock()
+def _busy_syms():
+    """Symbols that already have a trade: open on Deriv, buy sent but not answered, or timed out recently."""
+    now = time.time()
+    busy = set(_contract_sym.values())
+    busy.update(v[0] for v in list(_trade_pending.values()))
+    busy.update(info[0] for info, t in list(_timed_out.values()) if now - t < TIMED_OUT_HOLD_SECONDS)
+    return busy
+
+
+def _persist_losses():
+    """Save the martingale streaks so the next GitHub Actions run starts where this one stopped."""
+    if trade_sync and TRADING_ENABLED:
+        try:
+            trade_sync.save_martingale({s: v['losses'] for s, v in list(_trade_state.items())})
+        except Exception as e:
+            print(f"[{get_ts()}] [trades] could not save martingale state: {e}")
+
+
+def _load_martingale_state():
+    if not (trade_sync and TRADING_ENABLED):
+        return
+    if not trade_sync.is_enabled():
+        print(f"[{get_ts()}] [trades] no Firebase connection - martingale starts from the base stake")
+        return
+    saved = trade_sync.load_martingale()
+    if saved is None:
+        print(f"[{get_ts()}] [trades] could not read the saved martingale state - starting from the base stake")
+        return
+    for sym, n in saved.items():
+        if sym in SYMBOL_MULTIPLIER:
+            _tstate(sym)['losses'] = max(0, min(TRADE_MAX_LOSSES - 1, int(n)))
+    shown = {s: v for s, v in saved.items() if v}
+    print(f"[{get_ts()}] [trades] martingale restored from the last run: {shown or 'all at base stake'}")
 
 
 def trade_signal(base_symbol, direction):
-    """Called from the signal code (live candles only). Every signal is kept until it is placed."""
+    """Queues an entry. Only called when a 7-tick candle has CLOSED with the signal still on it (see _confirm_entry)."""
     with _waiting_lock:
-        _waiting.append([base_symbol, direction, 0, ""])
+        _waiting.append([base_symbol, direction, 0, "", time.time()])
 
 
 def _find_demo_account(headers):
@@ -3199,9 +3253,10 @@ def _trade_connect():
     r = requests.post(f"https://api.derivws.com/trading/v1/options/accounts/{acc}/otp",
                       headers=headers, timeout=20)
     r.raise_for_status()
-    url = r.json()["data"]["url"]                    # one-time URL, valid 120 s: connect right away
+    url = r.json()["data"]["url"]                  # one-time URL, valid 120 s: connect right away
     ws = websocket.WebSocketApp(url, on_open=_trade_on_open, on_message=_trade_on_message,
                                 on_close=_trade_on_close, on_error=_trade_on_error)
+    _trade_conn['ok'] = False
     _trade_conn['ws'] = ws
     threading.Thread(target=ws.run_forever, kwargs={"ping_interval": 20}, daemon=True).start()
     t0 = time.time()
@@ -3212,87 +3267,151 @@ def _trade_connect():
     print(f"[{get_ts()}] TRADING: connected to DEMO account {acc}")
 
 
+def _ensure_trade_conn():
+    """Opens the trading socket if it is not open. Retries are spaced 10 s apart."""
+    if _trade_conn['ok']:
+        return
+    with _trade_connect_lock:
+        if _trade_conn['ok']:
+            return
+        if time.time() < _trade_conn['retry_at']:
+            raise RuntimeError("waiting for the trading connection")
+        try:
+            _trade_connect()
+        except Exception:
+            _trade_conn['retry_at'] = time.time() + 10
+            raise
+
+
 def _trade_on_open(ws):
+    if ws is not _trade_conn['ws']:
+        return
     _trade_conn['ok'] = True
-    # re-watch any contract that was open before a reconnect
+    _trade_conn['last_msg'] = time.time()
+    # re-watch every contract we track, then ask Deriv which contracts are really open (reconciliation)
     for cid in list(_contract_sym):
-        _trade_send({"proposal_open_contract": 1, "contract_id": cid, "subscribe": 1})
+        _trade_send({"proposal_open_contract": 1, "contract_id": cid, "subscribe": 1, "req_id": _next_req()})
+    _trade_send({"portfolio": 1, "req_id": _next_req()})
 
 
 def _trade_on_close(ws, code, msg):
+    if ws is not _trade_conn['ws']:
+        return
     _trade_conn['ok'] = False
-    print(f"[{get_ts()}] TRADING: connection closed ({code}) - will reconnect on the next signal")
+    print(f"[{get_ts()}] TRADING: connection closed ({code}) - reconnecting")
 
 
 def _trade_on_error(ws, err):
+    if ws is not _trade_conn['ws']:
+        return
     _trade_conn['ok'] = False
     print(f"[{get_ts()}] TRADING: connection error: {err}")
 
 
+def _adopt_contract(c):
+    """A contract that is open on the DEMO account but not tracked here (opened in an earlier run, or after a lost reply)."""
+    cid = c.get("contract_id")
+    sym = c.get("underlying_symbol") or c.get("symbol")
+    ctype = c.get("contract_type")
+    if cid is None or ctype not in ("MULTUP", "MULTDOWN") or sym not in SYMBOL_MULTIPLIER:
+        return False
+    if cid in _contract_sym:
+        return False
+    direction = "BUY" if ctype == "MULTUP" else "SELL"
+    stake = float(c.get("buy_price") or 0)
+    mult = SYMBOL_MULTIPLIER.get(sym)
+    _contract_sym[cid] = sym
+    _contract_info[cid] = {'direction': direction, 'stake': stake, 'mult': mult}
+    print(f"[{get_ts()}] TRADING: tracking open contract {cid} {sym} {direction} stake {stake:.2f} (found on the portfolio)")
+    if trade_sync:
+        try:
+            trade_sync.trade_opened(cid, sym, get_symbol_name(sym), direction, stake, mult)
+        except Exception as e:
+            print(f"[{get_ts()}] [trades] could not report the adopted trade: {e}")
+    _trade_send({"proposal_open_contract": 1, "contract_id": cid, "subscribe": 1, "req_id": _next_req()})
+    return True
+
+
 def _trade_on_message(ws, raw):
+    if ws is not _trade_conn['ws']:
+        return                                   # a socket we already replaced
+    _trade_conn['last_msg'] = time.time()
     try:
         msg = json.loads(raw)
     except Exception:
         return
-    if msg.get("msg_type") == "sell":
+    try:
+        _handle_trade_msg(msg)
+    except Exception as e:
+        print(f"[{get_ts()}] TRADING: message handling error: {type(e).__name__}: {e}")
+
+
+def _handle_trade_msg(msg):
+    mt = msg.get("msg_type")
+    if mt in ("ping", "pong"):
+        return
+    if mt == "sell":
         if "error" in msg:
             print(f"[{get_ts()}] TRADING: early close refused: {msg['error'].get('message')}")
             _closing.discard(msg.get("echo_req", {}).get("sell"))
         return
+    if mt == "portfolio" and "error" not in msg:
+        for c in (msg.get("portfolio") or {}).get("contracts", []) or []:
+            _adopt_contract(c)
+        return
     if "error" in msg:
         req = msg.get("req_id")
         info = _trade_pending.pop(req, None)
-        if info:
-            sym, direction, stake, base, tries = info
-            _tstate(sym)['open'] = False
-            reason = msg['error'].get('message')
+        _pending_t.pop(req, None)
+        reason = msg["error"].get("message")
+        if info is not None:
+            sym, direction, stake, base, tries, born = info
             if tries < 3:
                 with _waiting_lock:
-                    _waiting.insert(0, [base, direction, tries + 1, ""])
+                    _waiting.insert(0, [base, direction, tries + 1, "", born])
                 print(f"[{get_ts()}] TRADING: order rejected for {sym} ({reason}) - will retry (attempt {tries + 2} of 4)")
             else:
                 print(f"[{get_ts()}] TRADING: FAILED {sym} {direction} after 4 attempts: {reason}")
-        else:
-            print(f"[{get_ts()}] TRADING: error: {msg['error'].get('message')}")
-        return
-    mt = msg.get("msg_type")
-    if mt == "buy" and "buy" in msg:
-        info = _trade_pending.pop(msg.get("req_id"), None)
-        if not info:
             return
-        sym, direction, stake, base, tries = info
+        if _timed_out.pop(req, None) is not None:
+            print(f"[{get_ts()}] TRADING: a timed-out buy was rejected ({reason}) - no trade was placed")
+            return
+        print(f"[{get_ts()}] TRADING: error: {reason}")
+        return
+    if mt == "buy" and "buy" in msg:
+        req = msg.get("req_id")
+        info = _trade_pending.pop(req, None)
+        _pending_t.pop(req, None)
+        if info is None:
+            late = _timed_out.pop(req, None)
+            if late is None:
+                return
+            info = late[0]
+            print(f"[{get_ts()}] TRADING: the buy for {info[0]} answered after its timeout - tracking it")
+        sym, direction, stake, base, tries, born = info
         cid = msg["buy"]["contract_id"]
+        if cid in _contract_sym:
+            return                               # already adopted from the portfolio
         _contract_sym[cid] = sym
         mult_ = SYMBOL_MULTIPLIER.get(sym)
         _contract_info[cid] = {'direction': direction, 'stake': stake, 'mult': mult_}
         print(f"[{get_ts()}] TRADING: OPENED {direction} ({'MULTUP' if direction == 'BUY' else 'MULTDOWN'}) "
-              f"{sym}  stake {stake:.2f}  x{mult_}  contract {cid}")
+              f"{sym} stake {stake:.2f} x{mult_} contract {cid}")
         if trade_sync:
             try:
                 trade_sync.trade_opened(cid, sym, get_symbol_name(sym), direction, stake, mult_)
             except Exception as e:
                 print(f"[{get_ts()}] [trades] could not report the opened trade: {e}")
         _trade_send({"proposal_open_contract": 1, "contract_id": cid, "subscribe": 1, "req_id": _next_req()})
-    elif mt == "proposal_open_contract":
+        return
+    if mt == "proposal_open_contract":
         poc = msg.get("proposal_open_contract", {})
-        cid_open = poc.get("contract_id")
-        if not poc.get("is_sold") and cid_open in _contract_sym and cid_open not in _closing:
-            bid, buy = poc.get("bid_price"), poc.get("buy_price")
-            if bid is not None and buy is not None:
-                running_pl = float(bid) - float(buy)
-                if running_pl >= TAKE_PROFIT or running_pl <= -STOP_LOSS:
-                    why = "TAKE PROFIT" if running_pl >= TAKE_PROFIT else "STOP LOSS"
-                    _closing.add(cid_open)
-                    _close_why[cid_open] = why
-                    print(f"[{get_ts()}] TRADING: {why} on {_contract_sym[cid_open]} contract {cid_open} "
-                          f"at {running_pl:+.2f} - closing at market")
-                    _trade_send({"sell": cid_open, "price": 0, "req_id": _next_req()})
+        cid = poc.get("contract_id")
+        if cid not in _contract_sym:
+            return
         if poc.get("is_sold"):
-            _closing.discard(poc.get("contract_id"))
-            cid = poc.get("contract_id")
-            sym = _contract_sym.pop(cid, None)
-            if sym is None:
-                return
+            _closing.discard(cid)
+            sym = _contract_sym.pop(cid)
             profit = float(poc.get("profit", 0))
             info_ = _contract_info.pop(cid, {})
             why_ = _close_why.pop(cid, None) or ("take profit" if profit > 0 else "stop loss")
@@ -3303,7 +3422,6 @@ def _trade_on_message(ws, raw):
                 except Exception as e:
                     print(f"[{get_ts()}] [trades] could not report the closed trade: {e}")
             st = _tstate(sym)
-            st['open'] = False
             if profit > 0:
                 st['losses'] = 0
             else:
@@ -3311,10 +3429,28 @@ def _trade_on_message(ws, raw):
                 if st['losses'] >= TRADE_MAX_LOSSES:
                     print(f"[{get_ts()}] TRADING: {sym} hit {TRADE_MAX_LOSSES} losses in a row - stake back to {BASE_STAKE}")
                     st['losses'] = 0
+            _persist_losses()
             result = "WIN" if profit > 0 else "LOSS"
-            print(f"[{get_ts()}] TRADING: {result} {sym} contract {cid}  profit {profit:.2f}  "
+            print(f"[{get_ts()}] TRADING: {result} {sym} contract {cid} profit {profit:.2f} "
                   f"next stake {_next_stake(sym):.2f}")
             _log_trade([_fmt_t(datetime.now()), sym, cid, result, f"{profit:.2f}", f"{_next_stake(sym):.2f}"])
+            return
+        if cid in _closing:
+            return
+        bid, buy = poc.get("bid_price"), poc.get("buy_price")
+        if bid is not None and buy is not None:
+            running_pl = float(bid) - float(buy)
+            if running_pl >= TAKE_PROFIT or running_pl <= -STOP_LOSS:
+                why = "TAKE PROFIT" if running_pl >= TAKE_PROFIT else "STOP LOSS"
+                _closing.add(cid)
+                _close_why[cid] = why
+                print(f"[{get_ts()}] TRADING: {why} on {_contract_sym[cid]} contract {cid} "
+                      f"at {running_pl:+.2f} - closing at market")
+                try:
+                    _trade_send({"sell": cid, "price": 0, "req_id": _next_req()})
+                except Exception as e:
+                    _closing.discard(cid)
+                    print(f"[{get_ts()}] TRADING: could not send the close for {cid}: {e}")
 
 
 def _log_trade(row):
@@ -3326,30 +3462,25 @@ def _log_trade(row):
         w.writerow(row)
 
 
-def _place_trade(base, direction, tries=0):
+def _place_trade(base, direction, tries=0, born=None):
     """Returns (True, '') if the order was sent, or (False, reason) if it must wait."""
     sym = TRADE_SYMBOL_MAP.get(base, base)
-    st = _tstate(sym)
     if sym not in SYMBOL_MULTIPLIER:
         return False, f"no multiplier set for {sym} in SYMBOL_MULTIPLIER"
-    if st['open']:
+    busy = _busy_syms()
+    if sym in busy:
         return False, f"{sym} has an open trade"
-    open_now = sum(1 for v in _trade_state.values() if v['open'])
-    if open_now >= MAX_OPEN_TRADES:
-        return False, f"{open_now} trades open (max {MAX_OPEN_TRADES})"
-    if not _trade_conn['ok']:
-        if time.time() < _trade_conn.get('retry_at', 0):
-            return False, "waiting for the trading connection"
-        try:
-            _trade_connect()
-        except Exception as e:
-            _trade_conn['retry_at'] = time.time() + 10
-            return False, f"trading connection failed ({type(e).__name__}: {e})"
+    if len(busy) >= MAX_OPEN_TRADES:
+        return False, f"{len(busy)} trades open (max {MAX_OPEN_TRADES})"
+    try:
+        _ensure_trade_conn()
+    except Exception as e:
+        return False, f"trading connection failed ({type(e).__name__}: {e})"
     multiplier = SYMBOL_MULTIPLIER[sym]
     stake = _next_stake(sym)
     req = _next_req()
-    st['open'] = True
-    _trade_pending[req] = (sym, direction, stake, base, tries)
+    _trade_pending[req] = (sym, direction, stake, base, tries, born if born is not None else time.time())
+    _pending_t[req] = time.time()
     try:
         _trade_send({
             "buy": 1,
@@ -3366,29 +3497,36 @@ def _place_trade(base, direction, tries=0):
             },
         })
     except Exception as e:
-        st['open'] = False
         _trade_pending.pop(req, None)
+        _pending_t.pop(req, None)
         _trade_conn['ok'] = False
         return False, f"send failed ({type(e).__name__}: {e})"
     return True, ""
 
 
 def _trade_worker():
-    """Places every waiting signal, in order. A signal leaves the list only when its order is sent."""
+    """Places every waiting entry, in order. An entry leaves the list when its order is sent or when it expires."""
     while running:
         with _waiting_lock:
             items = list(_waiting)
         if not items:
             time.sleep(0.5)
             continue
-        blocked = set()        # symbols that already have a waiting signal ahead of this one
+        now = time.time()
+        blocked = set()
         for item in items:
-            base, direction, tries, last = item
+            base, direction, tries, last, born = item
             sym = TRADE_SYMBOL_MAP.get(base, base)
+            if now - born > SIGNAL_EXPIRE_SECONDS:
+                with _waiting_lock:
+                    if item in _waiting:
+                        _waiting.remove(item)
+                print(f"[{get_ts()}] TRADING: {sym} {direction} entry EXPIRED after {SIGNAL_EXPIRE_SECONDS}s - not placed")
+                continue
             if sym in blocked:
-                continue       # keep the order of signals for the same symbol
+                continue
             try:
-                ok, reason = _place_trade(base, direction, tries)
+                ok, reason = _place_trade(base, direction, tries, born)
             except Exception as e:
                 ok, reason = False, f"{type(e).__name__}: {e}"
             if ok:
@@ -3402,6 +3540,99 @@ def _trade_worker():
                     item[3] = reason
                     print(f"[{get_ts()}] TRADING: {sym} {direction} waiting - {reason}")
         time.sleep(1)
+
+
+def _pending_watchdog():
+    """A buy with no reply after PENDING_TIMEOUT_SECONDS is checked on the portfolio instead of blocking its symbol forever."""
+    while running:
+        time.sleep(5)
+        now = time.time()
+        for req, t in list(_pending_t.items()):
+            if now - t < PENDING_TIMEOUT_SECONDS:
+                continue
+            info = _trade_pending.pop(req, None)
+            _pending_t.pop(req, None)
+            if info is None:
+                continue
+            _timed_out[req] = (info, now)
+            print(f"[{get_ts()}] TRADING: {info[0]} {info[1]} buy got no reply in {PENDING_TIMEOUT_SECONDS}s - "
+                  f"checking the portfolio before releasing {info[0]}")
+            try:
+                _trade_send({"portfolio": 1, "req_id": _next_req()})
+            except Exception:
+                pass                             # socket down: the reconnect asks the portfolio anyway
+        for req, (info, t) in list(_timed_out.items()):
+            if now - t > 600:
+                _timed_out.pop(req, None)
+
+
+def _trade_keeper():
+    """Keeps the trading socket alive: connects it, pings it, and reconnects it when it goes quiet or drops."""
+    last_ping = 0.0
+    last_problem = ""
+    while running:
+        time.sleep(5)
+        try:
+            if _trade_conn['ok']:
+                now = time.time()
+                if now - _trade_conn['last_msg'] > TRADE_IDLE_SECONDS:
+                    print(f"[{get_ts()}] TRADING: no message for {TRADE_IDLE_SECONDS}s - reconnecting")
+                    _trade_conn['ok'] = False
+                    try:
+                        _trade_conn['ws'].close()
+                    except Exception:
+                        pass
+                    continue
+                if now - last_ping >= TRADE_PING_SECONDS:
+                    _trade_send({"ping": 1})
+                    last_ping = now
+            else:
+                _ensure_trade_conn()
+                last_ping = 0.0
+            last_problem = ""
+        except Exception as e:
+            problem = f"{type(e).__name__}: {e}"
+            if problem != last_problem:
+                print(f"[{get_ts()}] TRADING: connection problem - {problem} (retrying)")
+                last_problem = problem
+
+
+def _strategy_exit(base, kind):
+    """EXIT / INVALID from the signal logic. Logged always; closes the trade only when CLOSE_ON_EXIT is True."""
+    direction = kind.split()[-1]
+    cids = [c for c, s in _contract_sym.items()
+            if s == base and _contract_info.get(c, {}).get('direction') == direction and c not in _closing]
+    if not cids:
+        return
+    cid = cids[0]
+    if not CLOSE_ON_EXIT:
+        print(f"[{get_ts()}] TRADING: {kind} on {base} - contract {cid} kept open (take profit / stop loss still active)")
+        return
+    _closing.add(cid)
+    _close_why[cid] = "exit signal"
+    print(f"[{get_ts()}] TRADING: {kind} on {base} - closing contract {cid} at market")
+    try:
+        _trade_send({"sell": cid, "price": 0, "req_id": _next_req()})
+    except Exception as e:
+        _closing.discard(cid)
+        _close_why.pop(cid, None)
+        print(f"[{get_ts()}] TRADING: could not close {cid}: {e}")
+
+
+def _confirm_entry(symbol, sd, c, last):
+    """Called when a 7-tick candle CLOSES. A BUY/SELL seen earlier on this candle is placed only if the closed candle still shows it."""
+    cand = sd.pop('entry_candidate', None)
+    if cand is None or cand['open_time'] != c['open_time']:
+        return
+    if last['fire'] != cand['kind']:
+        print(f"[{get_ts()}] [{symbol}] {cand['kind']} NOT placed - the candle closed without it (lines repainted)")
+        return
+    if DUAL_TIME_FRAME and HTF_HARD_ENFORCE and not _htf_allows_entry(symbol, cand['kind'], c, cand['ts']):
+        print(f"[{get_ts()}] [{symbol}] {cand['kind']} NOT placed - the 1-min signal is no longer active")
+        return
+    if TRADING_ENABLED:
+        trade_signal(symbol[:-len(T5)], cand['kind'])
+        print(f"[{get_ts()}] [{symbol}] {cand['kind']} CONFIRMED at candle close - order queued")
 
 
 def _diag_loop():
@@ -3456,6 +3687,7 @@ if __name__ == "__main__":
 
     if trade_sync and TRADING_ENABLED:
         trade_sync.init()                      # trades -> website (needs the Firebase key; otherwise just logs a warning)
+        _load_martingale_state()
     start_ws()
     threading.Thread(target=run_dashboard, daemon=True).start()
     time.sleep(2)
