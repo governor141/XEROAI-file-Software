@@ -28,8 +28,8 @@ WHAT IT DOES
   * Gives signals only:
         BUY    MAP and SIGNAL both go below IntBB lower, MAP curves up, both are
                back inside, MAP rising  (higher time frame: judged on candle close, NO external BB;
-               lower tick series: also needs the close ABOVE external BB upper)
-        SELL   mirror image  (lower tick series: close BELOW external BB lower)
+               lower tick series: also needs the candle HIGH above the external BB upper, the close itself is irrelevant)
+        SELL   mirror image  (lower tick series: candle LOW below external BB lower, close irrelevant)
         EXIT   BUY  exits when MAP/SIGNAL cross while both are above the upper band
                SELL exits when they cross while both are below the lower band
         A repeat of the same direction is shown as IGNORED (BUY, SELL, BUY ...).
@@ -173,14 +173,19 @@ BB_DEVIATION = 1.0
 EXT_BB_PERIOD    = 60
 EXT_BB_DEVIATION = 0.400
 
-# ---- NEW RULE FOR THE HIGHER TIME FRAME ONLY (the 15-tick series) ----
-# True : the 15-tick series has NO external BB (no filter, no lines drawn) and fires purely on the rules
-#        (a)-(e): MAP out of IntBB -> SIGNAL out together -> MAP curves (>=5% of band width) -> MAP and SIGNAL
-#        both back in -> MAP rising/falling on the re-entry candle. The 5-tick series is NOT changed.
-# False: old behaviour (external BB filter on both series).
+# ---- EXTERNAL BB SCOPE ----
+# The external BB (entry filter AND chart lines) exists ONLY on the 7-tick series.
+# The 1-min (higher time frame) series is rules-only: NO external BB filter, NO ExtBB lines drawn.
+# HTF_RULES_ONLY keeps its role of enabling the 1-min invalidation / active-signal tracking below.
 HTF_RULES_ONLY = True
 # True : the 15-tick series is judged ONLY when its candle closes (no intrabar scan on the forming candle).
 HTF_JUDGE_ON_CLOSE_ONLY = True
+# True : the 1-min EXIT cross (MAP/SIGNAL crossing OUTSIDE the band) is judged on the FORMING
+#        1-min candle the moment it appears - no waiting for the candle to close. The 1-min
+#        ENTRIES (BUY/SELL) still wait for the close (HTF_JUDGE_ON_CLOSE_ONLY). This keeps the
+#        higher-time-frame direction gate honest: once the lines cross outside the band, the
+#        1-min direction is over immediately, the gate closes and NO 7-tick entry can fire after it.
+HTF_EXIT_INTRABAR = True
 # True : a 15-tick BUY/SELL is CANCELLED the moment it becomes invalid (only if the lines never reached the
 #        opposite band after the signal):
 #          inside cross : BUY  -> MAP crosses below SIGNAL while both lines are inside the bands
@@ -189,6 +194,15 @@ HTF_JUDGE_ON_CLOSE_ONLY = True
 #                         SELL -> MAP and SIGNAL both back above the upper band on the same candle
 #        The next signal then needs all five conditions again, starting from a new dip / peak.
 HTF_INVALIDATION = True
+
+# ---- Strict re-entry rule ----
+# True : a BUY/SELL fires ONLY when BOTH MAP and SIGNAL are back INSIDE the band after the
+#        excursion - exactly the rule in the header. While MAP itself is still outside the band
+#        the excursion stays open and NO evaluation / signal happens.
+# False: old behaviour - the trade fired the moment SIGNAL re-entered even while MAP was still
+#        outside the band (so a signal could appear with MAP never having come back in, and a
+#        rejected fire destroyed the excursion mid-dip and rebuilt it shallow).
+STRICT_BOTH_INSIDE = True
 
 # ---- Minimum excursion depth ----
 # How far MAP must go beyond the band edge before it turns, as a fraction of the band width (upper - lower).
@@ -209,29 +223,8 @@ MAP_WINDOW_SIZE   = BB_PERIOD + SIGNAL_PERIOD + 50
 # ============================================================
 
 TRADING_SYMBOLS = [
-    {"symbol": "R_10",    "name": "Volatility 10 Index"},
-    {"symbol": "R_25",    "name": "Volatility 25 Index"},
-    {"symbol": "R_50",    "name": "Volatility 50 Index"},
-    {"symbol": "R_75",    "name": "Volatility 75 Index"},
-    {"symbol": "R_100",   "name": "Volatility 100 Index"},
-    {"symbol": "1HZ10V",  "name": "Volatility 10 (1s) Index"},
-    {"symbol": "1HZ15V",  "name": "Volatility 15 (1s) Index"},
-    {"symbol": "1HZ25V",  "name": "Volatility 25 (1s) Index"},
-    {"symbol": "1HZ30V",  "name": "Volatility 30 (1s) Index"},
-    {"symbol": "1HZ50V",  "name": "Volatility 50 (1s) Index"},
-    {"symbol": "1HZ75V",  "name": "Volatility 75 (1s) Index"},
-    {"symbol": "1HZ90V",  "name": "Volatility 90 (1s) Index"},
-    {"symbol": "1HZ100V", "name": "Volatility 100 (1s) Index"},
-    {"symbol": "JD10",    "name": "Jump 10 Index"},
-    {"symbol": "JD25",    "name": "Jump 25 Index"},
-    {"symbol": "JD50",    "name": "Jump 50 Index"},
-    {"symbol": "JD75",    "name": "Jump 75 Index"},
-    {"symbol": "JD100",   "name": "Jump 100 Index"},
-    {"symbol": "stpRNG",  "name": "Step Range Index"},
-    {"symbol": "stpRNG2", "name": "Step Range Index 2"},
-    {"symbol": "stpRNG3", "name": "Step Range Index 3"},
-    {"symbol": "stpRNG4", "name": "Step Range Index 4"},
-    {"symbol": "stpRNG5", "name": "Step Range Index 5"},
+    {"symbol": "cryBTCUSD", "name": "BTC/USD"},
+    {"symbol": "cryETHUSD", "name": "ETH/USD"},
 ]
 
 
@@ -427,9 +420,15 @@ def _process_candle(tf, candle, symbol, dashboard_key, ts, inject=None):
 
     close_list = list(tf['close_prices'])
 
-    # External Bollinger Band on price (period 60, deviation 0.4): entry filter
     is_htf = HTF_RULES_ONLY and not str(symbol).endswith(T5)   # the 1-min (higher time frame) series
-    ext_up, ext_dn = calc_bb(close_list, EXT_BB_PERIOD, EXT_BB_DEVIATION)   # now used by BOTH series
+    is_htf_series = not str(symbol).endswith(T5)               # this engine IS the 1-min series (regardless of HTF_RULES_ONLY)
+    # External Bollinger Band on price (period 60, deviation 0.4): entry filter.
+    # ONLY the 7-tick series has it — the external BB was REMOVED from the 1-min series
+    # (no filter, no chart lines); the 1-min fires purely on the MAP/SIGNAL/IntBB rules.
+    if is_htf_series:
+        ext_up = ext_dn = None
+    else:
+        ext_up, ext_dn = calc_bb(close_list, EXT_BB_PERIOD, EXT_BB_DEVIATION)
     tf['last_ext_up'] = ext_up
     tf['last_ext_dn'] = ext_dn
 
@@ -479,9 +478,13 @@ def _process_candle(tf, candle, symbol, dashboard_key, ts, inject=None):
     if map_val is not None and sig_val is not None:
         diff = map_val - sig_val
         rel  = 1 if diff > 0 else (-1 if diff < 0 else 0)
-        prev_diff = tf.get('xdiff_prev')
-        tf['xdiff_prev'] = diff
-        if (prev_diff is not None and rel != 0 and prev_diff * diff < 0
+        # Sign state machine: a cross = flip of the LAST NONZERO sign. A candle where
+        # MAP == SIGNAL exactly (diff == 0, happens on step indices) can no longer
+        # swallow the cross that follows it (the old prev_diff * diff < 0 test lost it).
+        prev_sign = tf.get('xsign_prev') or 0
+        if rel != 0:
+            tf['xsign_prev'] = rel
+        if (prev_sign != 0 and rel != 0 and rel != prev_sign
                 and bb_up is not None and bb_dn is not None):
             if map_val > bb_up and sig_val > bb_up:
                 cross_event = 'CROSS_ABOVE_UPPER'
@@ -595,7 +598,7 @@ def _process_candle(tf, candle, symbol, dashboard_key, ts, inject=None):
         sig_back_inside = ((not sig_out) and tf['excursion_both_out'] and tf['excursion_curved']
                            and map_val >  prev_map)
         _log_exc({'time': ts, 'symbol': symbol, 'tf': lbl, 'state': 'below', 'event': 'candle', 'map': _r(map_val), 'signal': _r(sig_val), 'bb_up': _r(bb_up), 'bb_dn': _r(bb_dn), 'prev_map': _r(prev_map), 'map_out': int(bool(map_out)), 'sig_out': int(bool(sig_out)), 'sig_back_inside': int(bool(sig_back_inside)), 'both_out': int(bool(tf['excursion_both_out'])), 'curved': int(bool(tf['excursion_curved'])), 'candles': tf['excursion_candles'], 'peak': _r(tf['excursion_extreme'])})
-        if map_out and not sig_back_inside:
+        if map_out and (STRICT_BOTH_INSIDE or not sig_back_inside):
             tf['wait_logged'] = False
             if sig_out:
                 tf['excursion_both_out'] = True
@@ -604,6 +607,8 @@ def _process_candle(tf, candle, symbol, dashboard_key, ts, inject=None):
                 tf['excursion_extreme'] = map_val
                 tf['exc_peak_depth'] = bb_dn - map_val
                 tf['exc_peak_min']   = min_depth
+                tf['excursion_curved'] = False   # a LOWER low cancels the earlier micro-turn; the curve
+                                                 # must now form after the FINAL low, not before it
             elif map_val > prev_map:
                 if tf.get('exc_peak_depth') is not None and tf['exc_peak_depth'] >= tf.get('exc_peak_min', min_depth):
                     tf['excursion_curved'] = True
@@ -618,7 +623,7 @@ def _process_candle(tf, candle, symbol, dashboard_key, ts, inject=None):
             # BOTH MAP and SIGNAL are back inside the lower band
             curved = tf['excursion_curved']
             rising = map_val > prev_map
-            ext_ok = (ext_up is not None) and (close_price > ext_up)
+            ext_ok = is_htf_series or ((ext_up is not None) and (float(candle['high']) > ext_up))
             both_out = tf['excursion_both_out']
             inside_ok = (map_val <= bb_up) and (sig_val is None or sig_val <= bb_up)   # truly INSIDE, not through the other side
             _reasons = ';'.join(name for name, ok in [('curve', curved), ('turn', rising), ('ext_band', ext_ok), ('both_out', both_out), ('inside', inside_ok)] if not ok)
@@ -647,8 +652,8 @@ def _process_candle(tf, candle, symbol, dashboard_key, ts, inject=None):
                 if not both_out: reasons.append("SIGNAL never went outside the band together with MAP")
                 if not inside_ok: reasons.append("MAP/SIGNAL jumped past the upper band instead of coming back inside")
                 if not ext_ok:
-                    reasons.append("price not above external BB↑ "
-                                   + (f"({close_price:.5f} <= {ext_up:.5f})" if ext_up is not None else "(band not ready)"))
+                    reasons.append("candle high not above external BB↑ "
+                                   + (f"({float(candle['high']):.5f} <= {ext_up:.5f})" if ext_up is not None else "(band not ready)"))
                 print(f"   [{symbol}] {lbl} ▲ LONG BUY re-entry REJECTED — {', '.join(reasons)}")
                 _log_decision(symbol, 'BUY', 'REJECT', None, f"[{lbl}] " + ', '.join(reasons))
             tf['excursion_state']   = None
@@ -683,7 +688,7 @@ def _process_candle(tf, candle, symbol, dashboard_key, ts, inject=None):
         sig_back_inside = ((not sig_out) and tf['excursion_both_out'] and tf['excursion_curved']
                            and map_val < prev_map)
         _log_exc({'time': ts, 'symbol': symbol, 'tf': lbl, 'state': 'above', 'event': 'candle', 'map': _r(map_val), 'signal': _r(sig_val), 'bb_up': _r(bb_up), 'bb_dn': _r(bb_dn), 'prev_map': _r(prev_map), 'map_out': int(bool(map_out)), 'sig_out': int(bool(sig_out)), 'sig_back_inside': int(bool(sig_back_inside)), 'both_out': int(bool(tf['excursion_both_out'])), 'curved': int(bool(tf['excursion_curved'])), 'candles': tf['excursion_candles'], 'peak': _r(tf['excursion_extreme'])})
-        if map_out and not sig_back_inside:
+        if map_out and (STRICT_BOTH_INSIDE or not sig_back_inside):
             tf['wait_logged'] = False
             if sig_out:
                 tf['excursion_both_out'] = True
@@ -692,6 +697,8 @@ def _process_candle(tf, candle, symbol, dashboard_key, ts, inject=None):
                 tf['excursion_extreme'] = map_val
                 tf['exc_peak_depth'] = map_val - bb_up
                 tf['exc_peak_min']   = min_depth
+                tf['excursion_curved'] = False   # a HIGHER high cancels the earlier micro-turn; the curve
+                                                 # must now form after the FINAL high, not before it
             elif map_val < prev_map:
                 if tf.get('exc_peak_depth') is not None and tf['exc_peak_depth'] >= tf.get('exc_peak_min', min_depth):
                     tf['excursion_curved'] = True
@@ -704,7 +711,7 @@ def _process_candle(tf, candle, symbol, dashboard_key, ts, inject=None):
             # BOTH MAP and SIGNAL are back inside the upper band
             curved  = tf['excursion_curved']
             falling = map_val < prev_map
-            ext_ok  = (ext_dn is not None) and (close_price < ext_dn)
+            ext_ok  = is_htf_series or ((ext_dn is not None) and (float(candle['low']) < ext_dn))
             both_out = tf['excursion_both_out']
             inside_ok = (map_val >= bb_dn) and (sig_val is None or sig_val >= bb_dn)   # truly INSIDE, not through the other side
             _reasons = ';'.join(name for name, ok in [('curve', curved), ('turn', falling), ('ext_band', ext_ok), ('both_out', both_out), ('inside', inside_ok)] if not ok)
@@ -733,8 +740,8 @@ def _process_candle(tf, candle, symbol, dashboard_key, ts, inject=None):
                 if not both_out: reasons.append("SIGNAL never went outside the band together with MAP")
                 if not inside_ok: reasons.append("MAP/SIGNAL jumped past the lower band instead of coming back inside")
                 if not ext_ok:
-                    reasons.append("price not below external BB↓ "
-                                   + (f"({close_price:.5f} >= {ext_dn:.5f})" if ext_dn is not None else "(band not ready)"))
+                    reasons.append("candle low not below external BB↓ "
+                                   + (f"({float(candle['low']):.5f} >= {ext_dn:.5f})" if ext_dn is not None else "(band not ready)"))
                 print(f"   [{symbol}] {lbl} ▼ SHORT SELL re-entry REJECTED — {', '.join(reasons)}")
                 _log_decision(symbol, 'SELL', 'REJECT', None, f"[{lbl}] " + ', '.join(reasons))
             tf['excursion_state']   = None
@@ -1098,7 +1105,7 @@ DIAG_COLS = [
     # where MAP / SIGNAL are relative to the internal bands on THIS candle
     "map_above_up", "sig_above_up", "map_below_dn", "sig_below_dn",
     "prev_map", "map_rising", "map_falling",
-    "close_above_extbb_up", "close_below_extbb_dn",
+    "candle_high_above_extbb_up", "candle_low_below_extbb_dn",
     # the excursion state machine (before / after this candle)
     "exc_state_before", "exc_state_after",
     "exc_candles_after", "exc_extreme_after", "exc_depth_after",
@@ -1172,7 +1179,7 @@ def _write_diag(symbol, sd, c, ts, o, kinds, last_dir_before, active_before, his
         _b(None if mp is None or up is None else mp > up), _b(None if sg is None or up is None else sg > up),
         _b(None if mp is None or dn is None else mp < dn), _b(None if sg is None or dn is None else sg < dn),
         _fnum(pm), _b(None if mp is None or pm is None else mp > pm), _b(None if mp is None or pm is None else mp < pm),
-        _b(None if eu is None else c['close'] > eu), _b(None if ed is None else c['close'] < ed),
+        _b(None if eu is None else c['high'] > eu), _b(None if ed is None else c['low'] < ed),
         pre.get('excursion_state') or "", state or "",
         post.get('excursion_candles') or 0, _fnum(ext), _fnum(depth),
         _b(post.get('excursion_curved')), _b(post.get('excursion_both_out')),
@@ -1395,7 +1402,7 @@ def _signal_update(symbol, sd, c, ts, fire, cross, historical, vals):
             sd['last_dir_time'] = ts
             note = ("MAP & SIGNAL out, curved, both back inside, MAP "
                     + ("rising" if fire == 'BUY' else "falling")
-                    + ("" if (HTF_RULES_ONLY and not symbol.endswith(T5)) else ", price beyond external BB"))
+                    + ("" if not symbol.endswith(T5) else ", candle beyond external BB"))
             _emit(symbol, sd, fire, c, ts, note, historical, vals)
             kinds.append(fire)
     return kinds
@@ -1628,6 +1635,8 @@ def _scan_signals(symbol, sd):
     Judge the trading rules on the lines as they are RIGHT NOW, including the forming candle (no close needed).
     Only the forming candle (bar 0) is judged here - older candles are never scanned for signals.
     A setup on the forming candle is signalled once (BUY/SELL alternation still applies).
+    On the 1-min series with HTF_JUDGE_ON_CLOSE_ONLY, only the EXIT / INVALID cross is acted on
+    intrabar (HTF_EXIT_INTRABAR) - 1-min entries are still judged only when the candle closes.
     """
     closed  = list(sd['closed'])[-_tail_len():]
     forming = dict(sd['forming']) if sd['forming'] else None
@@ -1644,10 +1653,13 @@ def _scan_signals(symbol, sd):
         fired.clear()
     idx = n - 1                                     # the forming candle, nothing older
     o = out[idx]
-    if o['cross'] and not o['fire'] and sd['active'] is not None:
+    if o['cross'] and not o['fire'] and (sd['active'] is not None
+            or (DUAL_TIME_FRAME and not symbol.endswith(T5))):
         # EXIT is judged on EVERY tick as well (not only when a candle closes): the MAP/SIGNAL cross outside
         # the band is caught the moment the live lines show it, instead of waiting for a close that may
-        # never show it (the lines repaint, so a cross seen on the final chart may not exist at close time)
+        # never show it (the lines repaint, so a cross seen on the final chart may not exist at close time).
+        # For the 1-min series this also closes the higher-time-frame direction gate immediately, so no
+        # 7-tick entry can fire after the cross even when there is no active trade to exit.
         cnd0 = cands[idx]
         ts0  = _open_dt(cnd0['open_time'])
         ld0, ac0 = sd['last_dir'], sd['active']
@@ -1655,6 +1667,8 @@ def _scan_signals(symbol, sd):
         if kinds0:
             o['detected'] = "intrabar: forming candle, no close needed"
             _write_diag(symbol, sd, cnd0, ts0, o, kinds0, ld0, ac0, False)
+    if not symbol.endswith(T5) and HTF_JUDGE_ON_CLOSE_ONLY:
+        return      # 1-min ENTRIES are judged only when the candle closes (only the exit cross runs intrabar)
     if not o['fire']:
         return
     key = (o['open_time'], o['fire'])
@@ -1909,7 +1923,7 @@ def _ingest_ohlc(symbol, o):
                 print(f"[{get_ts()}] [{symbol}] close-eval error: {type(e).__name__}: {e}")
     else:
         return                                               # stale update
-    if not HTF_JUDGE_ON_CLOSE_ONLY:
+    if (not HTF_JUDGE_ON_CLOSE_ONLY) or HTF_EXIT_INTRABAR:
         try:
             _scan_signals(symbol, sd)
         except Exception as e:
@@ -2479,7 +2493,8 @@ def start_ws():
         threading.Thread(target=_trade_worker, daemon=True).start()
         threading.Thread(target=_trade_keeper, daemon=True).start()
         threading.Thread(target=_pending_watchdog, daemon=True).start()
-        print(f"[{get_ts()}] TRADING ON - DEMO account - stake {BASE_STAKE}, x{TRADE_MULTIPLIER} after a loss, TP {TAKE_PROFIT}, SL {STOP_LOSS}, max {MAX_OPEN_TRADES} open, "
+        _trail_txt = ('arm ' + str(TRAIL_ARM_AT) + ' / giveback ' + str(TRAIL_GIVEBACK)) if TRAIL_ENABLED else 'off'
+        print(f"[{get_ts()}] TRADING ON - DEMO account - stake {BASE_STAKE}, x{TRADE_MULTIPLIER} after a loss, TP {TAKE_PROFIT}, SL {STOP_LOSS}, trail {_trail_txt}, {TRADES_PER_SIGNAL} trades per signal, max {MAX_OPEN_TRADES} open, "
               f"reset after {TRADE_MAX_LOSSES} losses, MULTUP/MULTDOWN with the per-symbol multiplier")
 
 
@@ -2558,7 +2573,7 @@ app.layout = dbc.Container([
         style={"fontSize": "1.3rem", "letterSpacing": "2px"}))),
     dbc.Row(dbc.Col(html.H6(
         f"{HTF_LABEL} candles streamed by Deriv + {TICKS_PER_CANDLE_2}-tick candles built from Deriv ticks  |  MT5-exact lines (repainting included)  |  IntBB({BB_PERIOD},{BB_DEVIATION}) on {'SIGNAL' if BB_ON_SIGNAL else 'MAP'}  |  "
-        f"ExtBB({EXT_BB_PERIOD},{EXT_BB_DEVIATION}) on price  |  times = UTC{TIME_OFFSET_HOURS:+d}h",
+        f"ExtBB({EXT_BB_PERIOD},{EXT_BB_DEVIATION}) on price — 7-tick series only  |  times = UTC{TIME_OFFSET_HOURS:+d}h",
         className="text-center text-secondary mb-2", style={"fontSize": "0.75rem"}))),
     dbc.Row(dbc.Col(html.H4(id='live-time', className="text-center text-warning mb-2"))),
     dbc.Row(dbc.Col(html.Div(id='status-bar', className="mb-2"))),
@@ -2604,7 +2619,7 @@ app.layout = dbc.Container([
 ], fluid=True, className="bg-dark p-3")
 
 
-def _draw_panel(fig, col, closed, forming, candle_win, tpc, events, show_legend):
+def _draw_panel(fig, col, closed, forming, candle_win, tpc, events, show_legend, draw_ext=True):
     """
     Draws ONE tick-candle panel into column `col`: price + ExtBB on row 1, MAP / SIGNAL / IntBB on row 2.
     MAP, SIGNAL and the bands are calculated from THIS panel's own candles (MT5-exact, repainting included).
@@ -2637,10 +2652,9 @@ def _draw_panel(fig, col, closed, forming, candle_win, tpc, events, show_legend)
             decreasing=dict(line=dict(color='#ffd54f', width=2), fillcolor='rgba(255,213,79,0.15)')),
             row=1, col=col)
 
-    # external Bollinger on price
+    # external Bollinger on price — drawn ONLY on the 7-tick panel (removed from the 1-min series)
     ex_t, ex_u, ex_m, ex_d = [], [], [], []
-    hide_ext = False                                         # ExtBB is drawn on BOTH charts (1-min and 15-tick)
-    for i in ([] if hide_ext else idx_all):
+    for i in (idx_all if draw_ext else []):
         if i >= EXT_BB_PERIOD - 1:
             u_, d_ = calc_bb(closes[i - EXT_BB_PERIOD + 1:i + 1], EXT_BB_PERIOD, EXT_BB_DEVIATION)
             ex_t.append(times[i]); ex_u.append(u_); ex_d.append(d_); ex_m.append((u_ + d_) / 2)
@@ -2769,8 +2783,8 @@ def _build_chart(sel_sym, candle_win, candle_win5, jumps=0, vlines=()):
     fig = make_subplots(rows=2, cols=2, shared_xaxes=True,
                         column_widths=[0.5, 0.5], row_heights=[0.62, 0.38],
                         horizontal_spacing=0.035, vertical_spacing=0.05)
-    info  = _draw_panel(fig, 1, closed,  forming,  candle_win,  HTF_LABEL,   events, True)
-    info5 = _draw_panel(fig, 2, closed5, forming5, candle_win5, f"{TICKS_PER_CANDLE_2}-tick", events5, False)
+    info  = _draw_panel(fig, 1, closed,  forming,  candle_win,  HTF_LABEL,   events, True,  draw_ext=False)
+    info5 = _draw_panel(fig, 2, closed5, forming5, candle_win5, f"{TICKS_PER_CANDLE_2}-tick", events5, False, draw_ext=True)
     try:
         marks5 = list(dashboard_data.get('ltf_marks', {}).get(sel_sym + T5, []))
         if marks5:
@@ -2912,7 +2926,7 @@ def refresh(n, sel_sym, cw, cw5, jumps, vl):
                                   style={"color": "#ffd54f"}))
         mid = (f"ExtBB↑ {tf.get('last_ext_up'):.5f}  ExtBB↓ {tf.get('last_ext_dn'):.5f}"
                if tf.get('last_ext_up') is not None
-               else "ExtBB loading")
+               else f"no ExtBB on the {HTF_LABEL} series (7-tick only)")
         lines.append(html.Div(mid, style={"color": "#4caf50"}))
     else:
         lines = [html.Div("no data yet", className="text-secondary")]
@@ -3071,6 +3085,52 @@ def _heartbeat(force=False):
           f"  trimmed {_guard_stats['trimmed_total']} old items so far{warn}")
 
 
+def _logic_audit():
+    """Runs inside the long-run guard. READ-ONLY checks that the live strategy state still obeys the
+    trading rules; warns loudly on drift so you can restart before it trades wrong. It NEVER changes a
+    decision and NEVER places or closes a trade.
+
+    Checks, per symbol:
+      1. 1-min candle continuity - a reconnect gap desynchronises every state machine (the MAP / SIGNAL
+         lines are then computed across a hole in time as if the candles were consecutive);
+      2. the hard direction gate (_htf_gate) agrees with the open 1-min interval in dual_intervals;
+      3. an active 7-tick signal has an open DUAL entry, and an open DUAL entry has an active 7-tick signal;
+      4. the repaint-confirmation queue is not growing forever.
+    """
+    issues = 0
+    for base in monitored_symbols():
+        sd  = symbol_data.get(base)
+        sd5 = symbol_data5.get(base)
+        if sd and len(sd['closed']) >= 2:
+            recent = list(sd['closed'])[-201:]
+            gaps = sum(1 for a, b in zip(recent, recent[1:])
+                       if b['open_time'] - a['open_time'] != HTF_GRANULARITY_SECONDS)
+            if gaps:
+                issues += 1
+                print(f"[{get_ts()}] ⚠ AUDIT [{base}]: {gaps} non-contiguous 1-min candle(s) in the last 200 - "
+                      f"strategy state may be desynchronised after a reconnect gap. Restart recommended.")
+        with dual_lock:
+            gate = _htf_gate.get(base) or {}
+            ivs  = dual_intervals.get(base, [])
+            live = next((i for i in reversed(ivs) if i['end'] is None), None)
+        if gate.get('dir') != (live or {}).get('dir'):
+            issues += 1
+            print(f"[{get_ts()}] ⚠ AUDIT [{base}]: direction gate ({gate.get('dir')}) disagrees with the open "
+                  f"1-min interval ({(live or {}).get('dir')}) - 7-tick entries may fire against a dead direction.")
+        open_duals = [d for d in dual_list if d['base'] == base and d['exit_time'] is None]
+        if sd5 and sd5['active'] and not open_duals:
+            issues += 1
+            print(f"[{get_ts()}] ⚠ AUDIT [{base}]: 7-tick signal {sd5['active']} is active but no open DUAL entry exists.")
+        if open_duals and (not sd5 or not sd5['active']):
+            issues += 1
+            print(f"[{get_ts()}] ⚠ AUDIT [{base}]: {len(open_duals)} DUAL entr(y/ies) open but the 7-tick series has no active signal.")
+        if sd and len(sd['pending_check']) > 200:
+            issues += 1
+            print(f"[{get_ts()}] ⚠ AUDIT [{base}]: {len(sd['pending_check'])} unresolved repaint checks - "
+                  f"the confirm / repaint step may have stalled.")
+    return issues
+
+
 def _long_run_guard():
     """Background thread. Runs for as long as the program runs. Never raises."""
     _guard_stats['started'] = time.time()
@@ -3080,6 +3140,7 @@ def _long_run_guard():
             return
         try:
             _long_run_pass()
+            _logic_audit()
             _heartbeat()
         except Exception as e:
             _guard_stats['errors'] += 1
@@ -3093,44 +3154,29 @@ def _long_run_guard():
 #   BUY  -> MULTUP,  SELL -> MULTDOWN  (multiplier contracts, closed by take profit / stop loss).
 # Martingale (per symbol): start at BASE_STAKE. After a LOSS the next stake is x TRADE_MULTIPLIER.
 # After a WIN it goes back to the base stake. After TRADE_MAX_LOSSES losses in a row it goes back to the base stake.
-# Only one open trade per symbol at a time. Every trade is written to TRADES_CSV.
+# Every confirmed signal opens TRADES_PER_SIGNAL identical trades (one 'batch') on that symbol. A new signal on the same symbol
+# waits until the whole previous batch has closed. The martingale moves ONCE per batch (batch total profit > 0 = win).
+# Every trade is written to TRADES_CSV.
 import queue
 
 TRADING_ENABLED       = True
 DERIV_APP_ID          = os.environ.get("DERIV_APP_ID", "")
 DERIV_DEMO_TOKEN      = os.environ.get("DERIV_PAT", "")       # your DEMO Personal Access Token (trade scope)
 DERIV_DEMO_ACCOUNT_ID = os.environ.get("DERIV_ACCOUNT_ID", "")   # optional: empty = find the DEMO account automatically
-BASE_STAKE            = 1
-TAKE_PROFIT           = 0.30      # close the trade early when it is up this much
-STOP_LOSS             = 0.40      # close the trade early when it is down this much
-MAX_OPEN_TRADES       = 10        # at most this many trades open at the same time, across all symbols
+BASE_STAKE            = 2
+TAKE_PROFIT           = 1         # close the trade early when it is up this much
+STOP_LOSS             = 2         # close the trade early when it is down this much
+TRAIL_ENABLED         = True      # trailing stop: lock in profit if the trade rises then falls back before reaching take profit
+TRAIL_ARM_AT          = 0.60      # the trailing stop switches on once the trade has been up this much at some point
+TRAIL_GIVEBACK        = 0.15      # once armed, close if profit falls this far below the highest profit reached
+MAX_OPEN_TRADES       = 10        # at most this many trades open at the same time, across all symbols (counts every trade, not every symbol)
+TRADES_PER_SIGNAL     = 5         # every confirmed signal opens this many identical trades (same stake, TP, SL and trailing stop each)
 TRADE_MULTIPLIER      = 2
 TRADE_MAX_LOSSES      = 5
 MAX_STAKE             = 7       # the martingale stake never goes above this (ladder: 1, 2, 4, 7, 7, ...)
 SYMBOL_MULTIPLIER    = {                            # multiplier used for each symbol (MULTUP / MULTDOWN)
-    "R_10":    2000,
-    "R_25":    800,
-    "R_50":    400,
-    "R_75":    200,
-    "R_100":   200,
-    "1HZ10V":  2000,
-    "1HZ15V":  300,
-    "1HZ25V":  800,
-    "1HZ30V":  140,
-    "1HZ50V":  400,
-    "1HZ75V":  200,
-    "1HZ90V":  45,
-    "1HZ100V": 200,
-    "JD10":    300,
-    "JD25":    150,
-    "JD50":    60,
-    "JD75":    50,
-    "JD100":   30,
-    "stpRNG":  3500,
-    "stpRNG2": 2000,
-    "stpRNG3": 1500,
-    "stpRNG4": 1000,
-    "stpRNG5": 500,
+    "cryBTCUSD": 100,
+    "cryETHUSD": 100,
 }
 TRADE_CURRENCY        = "USD"
 TRADE_SYMBOL_MAP      = {}                           # optional rename, e.g. {"1HZ10V": "R_10"}
@@ -3166,9 +3212,12 @@ _contract_sym       = {}                    # contract_id -> symbol (open contra
 _contract_info      = {}                    # contract_id -> {'direction', 'stake', 'mult'}
 _close_why          = {}                    # contract_id -> why the script closed it
 _closing            = set()                 # contract_ids we already asked Deriv to sell
+_peak_pl            = {}                    # contract_id -> highest running profit seen (for the trailing stop)
 _trade_conn         = {'ws': None, 'ok': False, 'req': 0, 'last_msg': 0.0, 'retry_at': 0.0}
 _waiting            = []                    # entries waiting to be placed: [base, direction, tries, last_reason, born]
 _waiting_lock       = threading.Lock()
+_batch              = {}                    # symbol -> {'born', 'stake', 'placed', 'closed', 'profit'}  the batch currently being traded
+_batch_lock         = threading.Lock()
 
 
 def _tstate(sym):
@@ -3202,6 +3251,53 @@ def _busy_syms():
     return busy
 
 
+def _open_count():
+    """Number of trades that are open, being bought, or recently timed out (every trade counts, not every symbol)."""
+    now = time.time()
+    n = len(_contract_sym) + len(_trade_pending)
+    n += sum(1 for info, t in list(_timed_out.values()) if now - t < TIMED_OUT_HOLD_SECONDS)
+    return n
+
+
+def _batch_try_finish(sym):
+    """Ends the batch on `sym` once none of its trades is open, being bought or waiting. The martingale then moves ONCE:
+    batch total profit > 0 = win (back to the base stake), otherwise one loss (stake x TRADE_MULTIPLIER)."""
+    with _batch_lock:
+        b = _batch.get(sym)
+        if b is None:
+            return
+        born = b['born']
+        now = time.time()
+        if any(i.get('batch') == born and c in _contract_sym for c, i in list(_contract_info.items())):
+            return
+        if any(v[0] == sym and v[5] == born for v in list(_trade_pending.values())):
+            return
+        if any(inf[0] == sym and inf[5] == born and now - t < TIMED_OUT_HOLD_SECONDS
+               for inf, t in list(_timed_out.values())):
+            return
+        with _waiting_lock:
+            if any(TRADE_SYMBOL_MAP.get(w[0], w[0]) == sym and w[4] == born for w in _waiting):
+                return
+        _batch.pop(sym, None)
+        if b['closed'] == 0:
+            print(f"[{get_ts()}] TRADING: {sym} batch ended with no closed trades - stake unchanged")
+            return
+        st = _tstate(sym)
+        total = b['profit']
+        if total > 0:
+            st['losses'] = 0
+        else:
+            st['losses'] += 1
+            if st['losses'] >= TRADE_MAX_LOSSES:
+                print(f"[{get_ts()}] TRADING: {sym} hit {TRADE_MAX_LOSSES} losses in a row - stake back to {BASE_STAKE}")
+                st['losses'] = 0
+        _persist_losses()
+        result = "WIN" if total > 0 else "LOSS"
+        print(f"[{get_ts()}] TRADING: BATCH {result} {sym} - {b['closed']} trade(s) closed, total {total:+.2f}, "
+              f"next stake {_next_stake(sym):.2f} per trade")
+        _log_trade([_fmt_t(datetime.now()), sym, "BATCH", result, f"{total:.2f}", f"{_next_stake(sym):.2f}"])
+
+
 def _persist_losses():
     """Save the martingale streaks so the next GitHub Actions run starts where this one stopped."""
     if trade_sync and TRADING_ENABLED:
@@ -3230,8 +3326,10 @@ def _load_martingale_state():
 
 def trade_signal(base_symbol, direction):
     """Queues an entry. Only called when a 7-tick candle has CLOSED with the signal still on it (see _confirm_entry)."""
+    born = time.time()                     # the same value on every entry of this signal = the batch id
     with _waiting_lock:
-        _waiting.append([base_symbol, direction, 0, "", time.time()])
+        for _ in range(max(1, int(TRADES_PER_SIGNAL))):
+            _waiting.append([base_symbol, direction, 0, "", born])
 
 
 def _find_demo_account(headers):
@@ -3361,18 +3459,23 @@ def _handle_trade_msg(msg):
         return
     if "error" in msg:
         req = msg.get("req_id")
-        info = _trade_pending.pop(req, None)
-        _pending_t.pop(req, None)
+        info = _trade_pending.get(req)
         reason = msg["error"].get("message")
         if info is not None:
             sym, direction, stake, base, tries, born = info
             if tries < 3:
                 with _waiting_lock:
                     _waiting.insert(0, [base, direction, tries + 1, "", born])
+                _trade_pending.pop(req, None)
+                _pending_t.pop(req, None)
                 print(f"[{get_ts()}] TRADING: order rejected for {sym} ({reason}) - will retry (attempt {tries + 2} of 4)")
             else:
+                _trade_pending.pop(req, None)
+                _pending_t.pop(req, None)
                 print(f"[{get_ts()}] TRADING: FAILED {sym} {direction} after 4 attempts: {reason}")
+                _batch_try_finish(sym)
             return
+        _pending_t.pop(req, None)
         if _timed_out.pop(req, None) is not None:
             print(f"[{get_ts()}] TRADING: a timed-out buy was rejected ({reason}) - no trade was placed")
             return
@@ -3394,7 +3497,7 @@ def _handle_trade_msg(msg):
             return                               # already adopted from the portfolio
         _contract_sym[cid] = sym
         mult_ = SYMBOL_MULTIPLIER.get(sym)
-        _contract_info[cid] = {'direction': direction, 'stake': stake, 'mult': mult_}
+        _contract_info[cid] = {'direction': direction, 'stake': stake, 'mult': mult_, 'batch': born}
         print(f"[{get_ts()}] TRADING: OPENED {direction} ({'MULTUP' if direction == 'BUY' else 'MULTDOWN'}) "
               f"{sym} stake {stake:.2f} x{mult_} contract {cid}")
         if trade_sync:
@@ -3411,6 +3514,7 @@ def _handle_trade_msg(msg):
             return
         if poc.get("is_sold"):
             _closing.discard(cid)
+            _peak_pl.pop(cid, None)
             sym = _contract_sym.pop(cid)
             profit = float(poc.get("profit", 0))
             info_ = _contract_info.pop(cid, {})
@@ -3421,6 +3525,16 @@ def _handle_trade_msg(msg):
                                             info_.get('stake', BASE_STAKE), profit, why_, info_.get('mult') or 1)
                 except Exception as e:
                     print(f"[{get_ts()}] [trades] could not report the closed trade: {e}")
+            result = "WIN" if profit > 0 else "LOSS"
+            b = _batch.get(sym)
+            if b is not None and info_.get('batch') == b['born']:
+                b['closed'] += 1
+                b['profit'] += profit
+                print(f"[{get_ts()}] TRADING: {result} {sym} contract {cid} profit {profit:.2f} "
+                      f"(batch: {b['closed']} closed, total {b['profit']:+.2f})")
+                _log_trade([_fmt_t(datetime.now()), sym, cid, result, f"{profit:.2f}", "-"])
+                _batch_try_finish(sym)
+                return
             st = _tstate(sym)
             if profit > 0:
                 st['losses'] = 0
@@ -3430,7 +3544,6 @@ def _handle_trade_msg(msg):
                     print(f"[{get_ts()}] TRADING: {sym} hit {TRADE_MAX_LOSSES} losses in a row - stake back to {BASE_STAKE}")
                     st['losses'] = 0
             _persist_losses()
-            result = "WIN" if profit > 0 else "LOSS"
             print(f"[{get_ts()}] TRADING: {result} {sym} contract {cid} profit {profit:.2f} "
                   f"next stake {_next_stake(sym):.2f}")
             _log_trade([_fmt_t(datetime.now()), sym, cid, result, f"{profit:.2f}", f"{_next_stake(sym):.2f}"])
@@ -3440,8 +3553,17 @@ def _handle_trade_msg(msg):
         bid, buy = poc.get("bid_price"), poc.get("buy_price")
         if bid is not None and buy is not None:
             running_pl = float(bid) - float(buy)
-            if running_pl >= TAKE_PROFIT or running_pl <= -STOP_LOSS:
-                why = "TAKE PROFIT" if running_pl >= TAKE_PROFIT else "STOP LOSS"
+            peak = max(_peak_pl.get(cid, running_pl), running_pl)
+            _peak_pl[cid] = peak
+            trail_hit = (TRAIL_ENABLED and peak >= TRAIL_ARM_AT and running_pl < TAKE_PROFIT
+                         and running_pl <= peak - TRAIL_GIVEBACK)
+            if running_pl >= TAKE_PROFIT or running_pl <= -STOP_LOSS or trail_hit:
+                if running_pl >= TAKE_PROFIT:
+                    why = "TAKE PROFIT"
+                elif running_pl <= -STOP_LOSS:
+                    why = "STOP LOSS"
+                else:
+                    why = f"TRAILING STOP (peak {peak:+.2f})"
                 _closing.add(cid)
                 _close_why[cid] = why
                 print(f"[{get_ts()}] TRADING: {why} on {_contract_sym[cid]} contract {cid} "
@@ -3467,17 +3589,28 @@ def _place_trade(base, direction, tries=0, born=None):
     sym = TRADE_SYMBOL_MAP.get(base, base)
     if sym not in SYMBOL_MULTIPLIER:
         return False, f"no multiplier set for {sym} in SYMBOL_MULTIPLIER"
-    busy = _busy_syms()
-    if sym in busy:
+    if born is None:
+        born = time.time()
+    b = _batch.get(sym)
+    if b is not None and b['born'] != born:
+        _batch_try_finish(sym)                    # an older batch: ends only when all of its trades are done
+        b = _batch.get(sym)
+        if b is not None and b['born'] != born:
+            return False, f"{sym} previous batch still open"
+    if b is None and sym in _busy_syms():
         return False, f"{sym} has an open trade"
-    if len(busy) >= MAX_OPEN_TRADES:
-        return False, f"{len(busy)} trades open (max {MAX_OPEN_TRADES})"
+    if _open_count() >= MAX_OPEN_TRADES:
+        return False, f"{_open_count()} trades open (max {MAX_OPEN_TRADES})"
     try:
         _ensure_trade_conn()
     except Exception as e:
         return False, f"trading connection failed ({type(e).__name__}: {e})"
     multiplier = SYMBOL_MULTIPLIER[sym]
-    stake = _next_stake(sym)
+    with _batch_lock:
+        b = _batch.get(sym)
+        if b is None:
+            b = _batch[sym] = {'born': born, 'stake': _next_stake(sym), 'placed': 0, 'closed': 0, 'profit': 0.0}
+    stake = b['stake']                            # one stake for the whole batch
     req = _next_req()
     _trade_pending[req] = (sym, direction, stake, base, tries, born if born is not None else time.time())
     _pending_t[req] = time.time()
@@ -3500,7 +3633,10 @@ def _place_trade(base, direction, tries=0, born=None):
         _trade_pending.pop(req, None)
         _pending_t.pop(req, None)
         _trade_conn['ok'] = False
+        if b['placed'] == 0:
+            _batch.pop(sym, None)
         return False, f"send failed ({type(e).__name__}: {e})"
+    b['placed'] += 1
     return True, ""
 
 
@@ -3522,6 +3658,7 @@ def _trade_worker():
                     if item in _waiting:
                         _waiting.remove(item)
                 print(f"[{get_ts()}] TRADING: {sym} {direction} entry EXPIRED after {SIGNAL_EXPIRE_SECONDS}s - not placed")
+                _batch_try_finish(sym)
                 continue
             if sym in blocked:
                 continue
@@ -3604,19 +3741,19 @@ def _strategy_exit(base, kind):
             if s == base and _contract_info.get(c, {}).get('direction') == direction and c not in _closing]
     if not cids:
         return
-    cid = cids[0]
     if not CLOSE_ON_EXIT:
-        print(f"[{get_ts()}] TRADING: {kind} on {base} - contract {cid} kept open (take profit / stop loss still active)")
+        print(f"[{get_ts()}] TRADING: {kind} on {base} - {len(cids)} contract(s) kept open (take profit / stop loss still active)")
         return
-    _closing.add(cid)
-    _close_why[cid] = "exit signal"
-    print(f"[{get_ts()}] TRADING: {kind} on {base} - closing contract {cid} at market")
-    try:
-        _trade_send({"sell": cid, "price": 0, "req_id": _next_req()})
-    except Exception as e:
-        _closing.discard(cid)
-        _close_why.pop(cid, None)
-        print(f"[{get_ts()}] TRADING: could not close {cid}: {e}")
+    for cid in cids:
+        _closing.add(cid)
+        _close_why[cid] = "exit signal"
+        print(f"[{get_ts()}] TRADING: {kind} on {base} - closing contract {cid} at market")
+        try:
+            _trade_send({"sell": cid, "price": 0, "req_id": _next_req()})
+        except Exception as e:
+            _closing.discard(cid)
+            _close_why.pop(cid, None)
+            print(f"[{get_ts()}] TRADING: could not close {cid}: {e}")
 
 
 def _confirm_entry(symbol, sd, c, last):
@@ -3676,9 +3813,9 @@ if __name__ == "__main__":
     print("  later you are told if a signal was REPAINTED AWAY or CONFIRMED.")
     print(f"  Times shown : UTC{TIME_OFFSET_HOURS:+d}h   Logs: ./{LOG_DIR}/")
     print(f"  Diagnostics : ./{LOG_DIR}/<symbol>_signal_diagnostic.csv  (candles where a signal fired, EXITED or was IGNORED, plus rejected setups; <symbol>_5t_... is the 5-tick series; both downloadable from the dashboard)")
-    print(f"  {HTF_LABEL} BUY  : MAP & SIGNAL both below IntBB lower, MAP curves up (>={MIN_EXCURSION_DEPTH_FRAC:.0%} band width), both back in, MAP rising, close > ExtBB upper")
-    print(f"  {HTF_LABEL} SELL : MAP & SIGNAL both above IntBB upper, MAP curves down (>={MIN_EXCURSION_DEPTH_FRAC:.0%} band width), both back in, MAP falling, close < ExtBB lower")
-    print(f"  {TICKS_PER_CANDLE_2}-tick BUY/SELL : same, plus close > ExtBB upper (BUY) / close < ExtBB lower (SELL)")
+    print(f"  {HTF_LABEL} BUY  : MAP & SIGNAL both below IntBB lower, MAP curves up (>={MIN_EXCURSION_DEPTH_FRAC:.0%} band width), both back in, MAP rising  (no external BB on the {HTF_LABEL})")
+    print(f"  {HTF_LABEL} SELL : MAP & SIGNAL both above IntBB upper, MAP curves down (>={MIN_EXCURSION_DEPTH_FRAC:.0%} band width), both back in, MAP falling  (no external BB on the {HTF_LABEL})")
+    print(f"  {TICKS_PER_CANDLE_2}-tick BUY/SELL : same, plus the external BB filter: candle HIGH above ExtBB upper (BUY) / candle LOW below ExtBB lower (SELL) - the close itself is irrelevant")
     print("  EXIT : BUY  -> MAP/SIGNAL cross while both above the upper band")
     print("         SELL -> MAP/SIGNAL cross while both below the lower band")
     print("=" * 70 + "\n")
