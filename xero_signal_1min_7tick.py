@@ -38,6 +38,9 @@ WHAT IT DOES
     history. The program tells you:
         REPAINTED AWAY  the signal no longer appears on the recalculated lines
         CONFIRMED       34+ candles later it is still there (the lines are final)
+    (This re-judging is OPTIONAL and OFF by default - REPAINT_TRACKING = False below: a signal is
+    final the moment its candle closes, and the 1-min direction gate stays open for the 7-tick
+    entry until a real EXIT cross, an INVALID cancel or a new 1-min signal.)
   * On start it replays the history Deriv sends, using the FINAL (repainted) lines
     like MT5's history chart. Those are marked HIST (no Telegram).
 
@@ -155,6 +158,16 @@ TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 # (bands on MAP).
 BB_ON_SIGNAL    = True
 MT5_REPLAY_BARS = 250   # how many candles are re-judged each time a candle closes
+
+# ---- Repaint tracking (the REPAINTED AWAY / CONFIRMED messages) ----
+# False = DEFAULT: a signal is FINAL the moment its candle closes on the live lines (recent candles
+#         only). The 1-min direction gate then stays OPEN for the 7-tick entry until a real EXIT cross,
+#         an INVALID cancel or a new 1-min signal. No REPAINTED AWAY messages are ever sent and
+#         repainting can no longer cancel a valid 1-min setup that is waiting for its 7-tick entry.
+# True  = old behaviour: every live signal is re-judged afterwards on the recalculated (repainted)
+#         MT5 lines; a signal that disappears there is declared REPAINTED AWAY, which ALSO closes
+#         the 1-min direction gate and blocks pending 7-tick entries.
+REPAINT_TRACKING = False
 
 # ---- MAP parameters (MQL4 DCE) ----
 PERIOD1       = 34
@@ -1010,7 +1023,7 @@ def _dual_on_event(symbol, kind, ts, c, vals, historical):
                             for d in dual_list:
                                 if d['iv'] is i:
                                     changed |= _dual_close(d, tclose, why)
-                elif d_ and parts[0] == 'REPAINTED':
+                elif d_ and parts[0] == 'REPAINTED' and REPAINT_TRACKING:
                     for i in [i for i in ivs if i['dir'] == d_ and i['signal_ts'] == ts]:
                         ivs.remove(i)
                         for d in dual_list:
@@ -1037,7 +1050,7 @@ def _dual_on_event(symbol, kind, ts, c, vals, historical):
                     for d in dual_list:
                         if d['base'] == base and d['dir'] == d_ and d['ltf_ts'] <= tl:
                             changed |= _dual_close(d, tl, why)
-                elif d_ and parts[0] == 'REPAINTED':
+                elif d_ and parts[0] == 'REPAINTED' and REPAINT_TRACKING:
                     for d in [d for d in dual_list if d['base'] == base and d['dir'] == d_ and d['ltf_candle_ts'] == ts]:
                         dual_list.remove(d)
                         _dual_rows.pop(f"{d['base']}|{d['dir']}|{_fmt_ts(d['ltf_candle_ts'])}", None)
@@ -1595,7 +1608,11 @@ def _history_pass(symbol, sd, n_new):
 
 
 def _repaint_check(symbol, sd, fire_by_time):
-    """Compare live signals with the lines as MT5 has recalculated them since."""
+    """Compare live signals with the lines as MT5 has recalculated them since.
+    SKIPPED entirely when REPAINT_TRACKING is False - a signal is final at candle close."""
+    if not REPAINT_TRACKING:
+        sd['pending_check'] = []
+        return
     keep = []
     now_n = len(sd['closed'])
     for p in sd['pending_check']:
@@ -1686,7 +1703,7 @@ def _scan_signals(symbol, sd):
     kinds = _signal_update(symbol, sd, cnd, ts, o['fire'], None, False, o['vals'])
     print(f"[{get_ts()}] [{symbol}] {o['fire']} detected - {o['detected']}  (candle {_fmt_t(ts)})")
     _write_diag(symbol, sd, cnd, ts, o, kinds, ld, ac, False)
-    if o['fire'] in kinds:
+    if REPAINT_TRACKING and o['fire'] in kinds:
         sd['pending_check'].append({'open_time': cnd['open_time'], 'kind': o['fire'], 'born': len(sd['closed']),
                                     'candle': dict(cnd), 'ts': ts, 'vals': o['vals']})
 
@@ -1740,11 +1757,12 @@ def _live_eval(symbol, sd, c):
     sd.setdefault('live_times', set()).add(c['open_time'])
     if last['fire']:
         sd.setdefault('live_fired', set()).add(c['open_time'])
-    if last['fire'] and last['fire'] in kinds:
+    if REPAINT_TRACKING and last['fire'] and last['fire'] in kinds:
         sd['pending_check'].append({'open_time': c['open_time'], 'kind': last['fire'], 'born': len(sd['closed']),
                                     'candle': dict(c), 'ts': ts, 'vals': last['vals']})
     _repaint_check(symbol, sd, {o['open_time']: o['fire'] for o in out})
-    _late_check(symbol, sd, tail, out)
+    if REPAINT_TRACKING:
+        _late_check(symbol, sd, tail, out)
 
 
 # ============================================================
