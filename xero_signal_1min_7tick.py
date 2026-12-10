@@ -27,9 +27,8 @@ WHAT IT DOES
     the NEXT candle arrives; a Deriv candle closes when Deriv starts the next one.
   * Gives signals only:
         BUY    MAP and SIGNAL both go below IntBB lower, MAP curves up, both are
-               back inside, MAP rising  (higher time frame: judged on candle close, NO external BB;
-               lower tick series: also needs the candle HIGH above the external BB upper, the close itself is irrelevant)
-        SELL   mirror image  (lower tick series: candle LOW below external BB lower, close irrelevant)
+               back inside, MAP rising  (both series: NO external BB; the 1-min is judged on candle close)
+        SELL   mirror image
         EXIT   BUY  exits when MAP/SIGNAL cross while both are above the upper band
                SELL exits when they cross while both are below the lower band
         A repeat of the same direction is shown as IGNORED (BUY, SELL, BUY ...).
@@ -182,13 +181,13 @@ SIGNAL_PERIOD = 5
 BB_PERIOD    = 89
 BB_DEVIATION = 1.0
 
-# ---- External Bollinger Band on PRICE (candle closes) — entry filter ----
+# ---- External Bollinger Band on PRICE — REMOVED from both series (these two numbers are no longer used) ----
 EXT_BB_PERIOD    = 60
 EXT_BB_DEVIATION = 0.400
 
 # ---- EXTERNAL BB SCOPE ----
-# The external BB (entry filter AND chart lines) exists ONLY on the 7-tick series.
-# The 1-min (higher time frame) series is rules-only: NO external BB filter, NO ExtBB lines drawn.
+# The external BB (entry filter AND chart lines) has been REMOVED from BOTH the 1-min and the 7-tick series.
+# Both series fire purely on the MAP / SIGNAL / IntBB rules: NO external BB filter, NO ExtBB lines drawn.
 # HTF_RULES_ONLY keeps its role of enabling the 1-min invalidation / active-signal tracking below.
 HTF_RULES_ONLY = True
 # True : the 15-tick series is judged ONLY when its candle closes (no intrabar scan on the forming candle).
@@ -236,8 +235,19 @@ MAP_WINDOW_SIZE   = BB_PERIOD + SIGNAL_PERIOD + 50
 # ============================================================
 
 TRADING_SYMBOLS = [
-    {"symbol": "cryBTCUSD", "name": "BTC/USD"},
-    {"symbol": "cryETHUSD", "name": "ETH/USD"},
+    {"symbol": "R_10",    "name": "Volatility 10 Index"},
+    {"symbol": "R_25",    "name": "Volatility 25 Index"},
+    {"symbol": "R_50",    "name": "Volatility 50 Index"},
+    {"symbol": "R_75",    "name": "Volatility 75 Index"},
+    {"symbol": "R_100",   "name": "Volatility 100 Index"},
+    {"symbol": "1HZ10V",  "name": "Volatility 10 (1s) Index"},
+    {"symbol": "1HZ15V",  "name": "Volatility 15 (1s) Index"},
+    {"symbol": "1HZ25V",  "name": "Volatility 25 (1s) Index"},
+    {"symbol": "1HZ30V",  "name": "Volatility 30 (1s) Index"},
+    {"symbol": "1HZ50V",  "name": "Volatility 50 (1s) Index"},
+    {"symbol": "1HZ75V",  "name": "Volatility 75 (1s) Index"},
+    {"symbol": "1HZ90V",  "name": "Volatility 90 (1s) Index"},
+    {"symbol": "1HZ100V", "name": "Volatility 100 (1s) Index"},
 ]
 
 
@@ -435,13 +445,9 @@ def _process_candle(tf, candle, symbol, dashboard_key, ts, inject=None):
 
     is_htf = HTF_RULES_ONLY and not str(symbol).endswith(T5)   # the 1-min (higher time frame) series
     is_htf_series = not str(symbol).endswith(T5)               # this engine IS the 1-min series (regardless of HTF_RULES_ONLY)
-    # External Bollinger Band on price (period 60, deviation 0.4): entry filter.
-    # ONLY the 7-tick series has it — the external BB was REMOVED from the 1-min series
-    # (no filter, no chart lines); the 1-min fires purely on the MAP/SIGNAL/IntBB rules.
-    if is_htf_series:
-        ext_up = ext_dn = None
-    else:
-        ext_up, ext_dn = calc_bb(close_list, EXT_BB_PERIOD, EXT_BB_DEVIATION)
+    # External Bollinger Band on price (period 60): REMOVED from BOTH the 1-min and the 7-tick series
+    # (no filter, no chart lines); both fire purely on the MAP/SIGNAL/IntBB rules.
+    ext_up = ext_dn = None
     tf['last_ext_up'] = ext_up
     tf['last_ext_dn'] = ext_dn
 
@@ -570,6 +576,7 @@ def _process_candle(tf, candle, symbol, dashboard_key, ts, inject=None):
         return None, cross_event
 
     fire_result = None
+    _curve_at_fire = False   # HARD RULE: stays False unless a real curve was confirmed on the fire candle
     state       = tf['excursion_state']
 
     if state is None:
@@ -636,7 +643,7 @@ def _process_candle(tf, candle, symbol, dashboard_key, ts, inject=None):
             # BOTH MAP and SIGNAL are back inside the lower band
             curved = tf['excursion_curved']
             rising = map_val > prev_map
-            ext_ok = is_htf_series or ((ext_up is not None) and (float(candle['high']) > ext_up))
+            ext_ok = True   # external BB removed: no price filter on any series
             both_out = tf['excursion_both_out']
             inside_ok = (map_val <= bb_up) and (sig_val is None or sig_val <= bb_up)   # truly INSIDE, not through the other side
             _reasons = ';'.join(name for name, ok in [('curve', curved), ('turn', rising), ('ext_band', ext_ok), ('both_out', both_out), ('inside', inside_ok)] if not ok)
@@ -649,6 +656,7 @@ def _process_candle(tf, candle, symbol, dashboard_key, ts, inject=None):
                       f"exc={tf['excursion_candles']}c  trough={tf['excursion_extreme']:.4f}  "
                       f"Price={close_price:.5f}")
                 fire_result = 'BUY'
+                _curve_at_fire = bool(curved)
                 if is_htf:
                     tf['htf_act'] = {'dir': 'BUY', 'reached': False,
                                      'prev_rel': (1 if map_val > sig_val else (-1 if map_val < sig_val else 0))}
@@ -657,7 +665,7 @@ def _process_candle(tf, candle, symbol, dashboard_key, ts, inject=None):
                 _log_decision(symbol, 'BUY', 'FIRE', confidence,
                                f"[{lbl}] Excursion curved after {tf['excursion_candles']} candles, "
                                f"MAP and SIGNAL re-entered above BB↓ while rising, "
-                               + (f"price above external BB↑ ({ext_up:.5f})" if ext_up is not None else f"no external-BB filter ({HTF_LABEL} rules)"))
+                               + (f"price above external BB↑ ({ext_up:.5f})" if ext_up is not None else f"no external-BB filter"))
             else:
                 reasons = []
                 if not curved: reasons.append("no curve (too shallow or still falling)")
@@ -724,7 +732,7 @@ def _process_candle(tf, candle, symbol, dashboard_key, ts, inject=None):
             # BOTH MAP and SIGNAL are back inside the upper band
             curved  = tf['excursion_curved']
             falling = map_val < prev_map
-            ext_ok  = is_htf_series or ((ext_dn is not None) and (float(candle['low']) < ext_dn))
+            ext_ok  = True   # external BB removed: no price filter on any series
             both_out = tf['excursion_both_out']
             inside_ok = (map_val >= bb_dn) and (sig_val is None or sig_val >= bb_dn)   # truly INSIDE, not through the other side
             _reasons = ';'.join(name for name, ok in [('curve', curved), ('turn', falling), ('ext_band', ext_ok), ('both_out', both_out), ('inside', inside_ok)] if not ok)
@@ -737,6 +745,7 @@ def _process_candle(tf, candle, symbol, dashboard_key, ts, inject=None):
                       f"exc={tf['excursion_candles']}c  peak={tf['excursion_extreme']:.4f}  "
                       f"Price={close_price:.5f}")
                 fire_result = 'SELL'
+                _curve_at_fire = bool(curved)
                 if is_htf:
                     tf['htf_act'] = {'dir': 'SELL', 'reached': False,
                                      'prev_rel': (1 if map_val > sig_val else (-1 if map_val < sig_val else 0))}
@@ -745,7 +754,7 @@ def _process_candle(tf, candle, symbol, dashboard_key, ts, inject=None):
                 _log_decision(symbol, 'SELL', 'FIRE', confidence,
                                f"[{lbl}] Excursion curved after {tf['excursion_candles']} candles, "
                                f"MAP and SIGNAL re-entered below BB↑ while falling, "
-                               + (f"price below external BB↓ ({ext_dn:.5f})" if ext_dn is not None else f"no external-BB filter ({HTF_LABEL} rules)"))
+                               + (f"price below external BB↓ ({ext_dn:.5f})" if ext_dn is not None else f"no external-BB filter"))
             else:
                 reasons = []
                 if not curved:  reasons.append("no curve (too shallow or still rising)")
@@ -770,6 +779,15 @@ def _process_candle(tf, candle, symbol, dashboard_key, ts, inject=None):
                 tf['excursion_extreme']  = map_val
                 _exc_peak_init(tf, 'below', map_val, bb_up, bb_dn)
 
+    # ── HARD-CODED RULE (cannot be switched off): NO BUY / SELL signal without a confirmed CURVE ──
+    # The curve = MAP reached its low (BUY) / high (SELL) outside the band, then turned back, and
+    # that turn was confirmed before MAP and SIGNAL re-entered the band. Every signal on BOTH the
+    # 1-min and the 7-tick series (live, forming candle and history replay) passes through this
+    # single exit point, so a signal with no curve is dropped here whatever any setting says.
+    if fire_result is not None and not _curve_at_fire:
+        print(f"   [{symbol}] {lbl} ✖ {fire_result} BLOCKED — no confirmed curve (hard rule)")
+        fire_result = None
+        tf['htf_act'] = None
     return fire_result, cross_event
 
 
@@ -1072,6 +1090,14 @@ def _disp_sym(base):
     return base[3:] if base.startswith('frx') else base
 
 
+def _trade_footer():
+    """Truthful Telegram footer: is the order actually being traded or not, and why."""
+    if TRADING_ENABLED:
+        return (f"<i>🤖 Auto-trading ON — the order is being placed on your Deriv DEMO account "
+                f"({TRADES_PER_SIGNAL} × stake, {EXPIRY_MINUTES}-min expiry)</i>")
+    return ("<i>⚠ Auto-trading OFF — no trade is placed. Set DERIV_APP_ID and DERIV_PAT "
+            "(in a .env file next to this script, or as environment variables) to enable it.</i>")
+
 def _dual_publish(d, symbol, c, ts, vals, historical):
     """Show a new dual signal: table + chart marker (always), console + Telegram (live only)."""
     ev = {'ts': ts, 'symbol': symbol, 'kind': 'DUAL ' + d['dir'], 'close': c['close'],
@@ -1095,7 +1121,7 @@ def _dual_publish(d, symbol, c, ts, vals, historical):
         f"{_htf_caps()} {d['dir']}: candle {_fmt_t(d['htf_signal_ts'])} (confirmed {_fmt_ts(d['htf_confirm'])})\n"
         f"{TICKS_PER_CANDLE_2}TICKS {d['dir']}: {_fmt_ts(d['ltf_candle_ts'])} — confirms the {_htf_caps()} {d['dir']}\n"
         f"Price: {c['close']}\nTime: {get_dt()}\n━━━━━━━━━━━━━━━━━━━━\n"
-        f"<i>Signal only — no trade is placed</i>")
+        f"{_trade_footer()}")
 
 
 def _write_signal_csv(ev):
@@ -1211,13 +1237,25 @@ def _write_diag(symbol, sd, c, ts, o, kinds, last_dir_before, active_before, his
 # ============================================================
 
 def _emit(symbol, sd, kind, c, ts, note, historical, vals):
-    if TRADING_ENABLED and not historical and symbol.endswith(T5):
-        if kind in ('BUY', 'SELL'):
-            # not traded yet: it is placed only if this candle CLOSES still showing the signal (see _confirm_entry)
-            sd['entry_candidate'] = {'open_time': c['open_time'], 'kind': kind, 'ts': ts}
-        elif kind.startswith(('EXIT', 'INVALID')):
-            _strategy_exit(symbol[:-len(T5)], kind)
-    note = note + _dual_on_event(symbol, kind, ts, c, vals, historical)     # dual time frame bookkeeping (adds a short tag to tick-series signals)
+    dual_note = _dual_on_event(symbol, kind, ts, c, vals, historical)     # dual time frame bookkeeping (adds a short tag to tick-series signals)
+    if (TRADING_ENABLED and not historical and symbol.endswith(T5)
+            and kind in ('BUY', 'SELL') and 'not confirmed' not in dual_note):
+        # Place the trade THE MOMENT the dual conditions are met: the 1-min gate was verified
+        # just before this in _signal_update and the dual was confirmed in _dual_on_event.
+        # No waiting for the candle to close, no re-judging on shifted lines - a fired signal is final.
+        base = symbol[:-len(T5)]
+        keys = sd.setdefault('traded_keys', set())
+        tkey = (c['open_time'], kind)
+        if tkey not in keys:                     # one trade per candle per direction - never duplicated
+            keys.add(tkey)
+            if len(keys) > 500:
+                keys.clear()                   # bound the set; a candle this old can never fire again anyway
+            trade_signal(base, kind)
+            print(f"[{get_ts()}] [{symbol}] {kind} conditions met with an active 1-min {kind} - "
+                  f"{TRADES_PER_SIGNAL} order(s) queued for {base}")
+    elif TRADING_ENABLED and not historical and symbol.endswith(T5) and kind.startswith(('EXIT', 'INVALID')):
+        _strategy_exit(symbol[:-len(T5)], kind)
+    note = note + dual_note
     ev = {
         'ts': ts, 'symbol': symbol, 'kind': kind, 'close': c['close'],
         'map': vals.get('map'), 'sig': vals.get('sig'),
@@ -1260,7 +1298,7 @@ def _emit(symbol, sd, kind, c, ts, note, historical, vals):
                 f"🟢 <b>{kind} SIGNAL — {_disp_sym(symbol)} — FROM {_htf_caps()}</b> {_icon}\n━━━━━━━━━━━━━━━━━━━━\n"
                 f"Pair: <b>{name}</b>\nSymbol: {symbol}\nCandle: {_fmt_t(ts)} (confirmed {_fmt_ts(ts + timedelta(seconds=HTF_GRANULARITY_SECONDS))})\n"
                 f"Close: {c['close']}\n⏳ <b>Wait for confirmation from the {TICKS_PER_CANDLE_2}-tick.</b>\n"
-                f"Time: {get_dt()}\n━━━━━━━━━━━━━━━━━━━━\n<i>Signal only — no trade is placed</i>",
+                f"Time: {get_dt()}\n━━━━━━━━━━━━━━━━━━━━\n{_trade_footer()}",
                 on_fail=lambda: sd.__setitem__('alert_failed', True))
         if kind.startswith(('EXIT', 'INVALID', 'REPAINTED')) and not symbol.endswith(T5):
             send_telegram(
@@ -1415,7 +1453,7 @@ def _signal_update(symbol, sd, c, ts, fire, cross, historical, vals):
             sd['last_dir_time'] = ts
             note = ("MAP & SIGNAL out, curved, both back inside, MAP "
                     + ("rising" if fire == 'BUY' else "falling")
-                    + ("" if not symbol.endswith(T5) else ", candle beyond external BB"))
+                    + "")
             _emit(symbol, sd, fire, c, ts, note, historical, vals)
             kinds.append(fire)
     return kinds
@@ -1749,8 +1787,7 @@ def _live_eval(symbol, sd, c):
             else:
                 _remember_fired(sd, fire_now, last['open_time'])
     kinds = _signal_update(symbol, sd, c, ts, fire_now, last['cross'], False, last['vals'])
-    if symbol.endswith(T5):
-        _confirm_entry(symbol, sd, c, last)
+    # trades are placed the moment the dual conditions are met (in _emit) - nothing to do at candle close
     _write_candle_csv(symbol, c, ts, last['vals'], kinds, False)
     _write_diag(symbol, sd, c, ts, last, kinds, ld, ac, False)
     sd['live_candles'] += 1
@@ -2511,9 +2548,8 @@ def start_ws():
         threading.Thread(target=_trade_worker, daemon=True).start()
         threading.Thread(target=_trade_keeper, daemon=True).start()
         threading.Thread(target=_pending_watchdog, daemon=True).start()
-        _trail_txt = ('arm ' + str(TRAIL_ARM_AT) + ' / giveback ' + str(TRAIL_GIVEBACK)) if TRAIL_ENABLED else 'off'
-        print(f"[{get_ts()}] TRADING ON - DEMO account - stake {BASE_STAKE}, x{TRADE_MULTIPLIER} after a loss, TP {TAKE_PROFIT}, SL {STOP_LOSS}, trail {_trail_txt}, {TRADES_PER_SIGNAL} trades per signal, max {MAX_OPEN_TRADES} open, "
-              f"reset after {TRADE_MAX_LOSSES} losses, MULTUP/MULTDOWN with the per-symbol multiplier")
+        print(f"[{get_ts()}] TRADING ON - DEMO account - stake {BASE_STAKE}, x{TRADE_MULTIPLIER} after a loss, {EXPIRY_MINUTES}-min expiry (no TP / SL), {TRADES_PER_SIGNAL} trades per signal, max {MAX_OPEN_TRADES} open, "
+              f"reset after {TRADE_MAX_LOSSES} losses, EXPIRYRANGE (Ends Between) contracts")
 
 
 # ============================================================
@@ -2591,7 +2627,7 @@ app.layout = dbc.Container([
         style={"fontSize": "1.3rem", "letterSpacing": "2px"}))),
     dbc.Row(dbc.Col(html.H6(
         f"{HTF_LABEL} candles streamed by Deriv + {TICKS_PER_CANDLE_2}-tick candles built from Deriv ticks  |  MT5-exact lines (repainting included)  |  IntBB({BB_PERIOD},{BB_DEVIATION}) on {'SIGNAL' if BB_ON_SIGNAL else 'MAP'}  |  "
-        f"ExtBB({EXT_BB_PERIOD},{EXT_BB_DEVIATION}) on price — 7-tick series only  |  times = UTC{TIME_OFFSET_HOURS:+d}h",
+        f"no external BB on either series  |  times = UTC{TIME_OFFSET_HOURS:+d}h",
         className="text-center text-secondary mb-2", style={"fontSize": "0.75rem"}))),
     dbc.Row(dbc.Col(html.H4(id='live-time', className="text-center text-warning mb-2"))),
     dbc.Row(dbc.Col(html.Div(id='status-bar', className="mb-2"))),
@@ -2802,7 +2838,7 @@ def _build_chart(sel_sym, candle_win, candle_win5, jumps=0, vlines=()):
                         column_widths=[0.5, 0.5], row_heights=[0.62, 0.38],
                         horizontal_spacing=0.035, vertical_spacing=0.05)
     info  = _draw_panel(fig, 1, closed,  forming,  candle_win,  HTF_LABEL,   events, True,  draw_ext=False)
-    info5 = _draw_panel(fig, 2, closed5, forming5, candle_win5, f"{TICKS_PER_CANDLE_2}-tick", events5, False, draw_ext=True)
+    info5 = _draw_panel(fig, 2, closed5, forming5, candle_win5, f"{TICKS_PER_CANDLE_2}-tick", events5, False, draw_ext=False)
     try:
         marks5 = list(dashboard_data.get('ltf_marks', {}).get(sel_sym + T5, []))
         if marks5:
@@ -2944,7 +2980,7 @@ def refresh(n, sel_sym, cw, cw5, jumps, vl):
                                   style={"color": "#ffd54f"}))
         mid = (f"ExtBB↑ {tf.get('last_ext_up'):.5f}  ExtBB↓ {tf.get('last_ext_dn'):.5f}"
                if tf.get('last_ext_up') is not None
-               else f"no ExtBB on the {HTF_LABEL} series (7-tick only)")
+               else "no external BB (removed)")
         lines.append(html.Div(mid, style={"color": "#4caf50"}))
     else:
         lines = [html.Div("no data yet", className="text-secondary")]
@@ -3169,7 +3205,8 @@ def _long_run_guard():
 # AUTOMATIC TRADING - Deriv Options DEMO account only
 # ============================================================
 # A confirmed signal on a symbol places a trade on that symbol:
-#   BUY  -> MULTUP,  SELL -> MULTDOWN  (multiplier contracts, closed by take profit / stop loss).
+#   BUY or SELL -> EXPIRYRANGE (Ends Between): wins if the price at expiry is between the two barriers. The contract has no direction,
+#   so a BUY and a SELL signal open the same kind of trade. It settles by itself after EXPIRY_MINUTES.
 # Martingale (per symbol): start at BASE_STAKE. After a LOSS the next stake is x TRADE_MULTIPLIER.
 # After a WIN it goes back to the base stake. After TRADE_MAX_LOSSES losses in a row it goes back to the base stake.
 # Every confirmed signal opens TRADES_PER_SIGNAL identical trades (one 'batch') on that symbol. A new signal on the same symbol
@@ -3177,32 +3214,82 @@ def _long_run_guard():
 # Every trade is written to TRADES_CSV.
 import queue
 
+def _load_dotenv(path=".env"):
+    """Read KEY=VALUE lines from a .env file next to this script into os.environ
+    (only for keys that are not already set for real)."""
+    try:
+        if not os.path.exists(path):
+            return
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].strip()
+                k, _, v = line.partition("=")
+                k, v = k.strip(), v.strip().strip('"').strip("'")
+                if k and v and k not in os.environ:
+                    os.environ[k] = v
+        print(f"[{get_ts()}] Loaded settings from {os.path.abspath(path)}")
+    except Exception as e:
+        print(f"[{get_ts()}] Could not read {path}: {e}")
+
+
+_load_dotenv()   # <-- put DERIV_APP_ID / DERIV_PAT / DERIV_ACCOUNT_ID in a .env file OR in the environment
+
+
+def _env(*names):
+    for n in names:
+        v = os.environ.get(n, "").strip()
+        if v:
+            return v
+    return ""
+
+
 TRADING_ENABLED       = True
-DERIV_APP_ID          = os.environ.get("DERIV_APP_ID", "")
-DERIV_DEMO_TOKEN      = os.environ.get("DERIV_PAT", "")       # your DEMO Personal Access Token (trade scope)
-DERIV_DEMO_ACCOUNT_ID = os.environ.get("DERIV_ACCOUNT_ID", "")   # optional: empty = find the DEMO account automatically
-BASE_STAKE            = 2
-TAKE_PROFIT           = 1         # close the trade early when it is up this much
-STOP_LOSS             = 2         # close the trade early when it is down this much
-TRAIL_ENABLED         = True      # trailing stop: lock in profit if the trade rises then falls back before reaching take profit
-TRAIL_ARM_AT          = 0.60      # the trailing stop switches on once the trade has been up this much at some point
-TRAIL_GIVEBACK        = 0.15      # once armed, close if profit falls this far below the highest profit reached
-MAX_OPEN_TRADES       = 10        # at most this many trades open at the same time, across all symbols (counts every trade, not every symbol)
-TRADES_PER_SIGNAL     = 5         # every confirmed signal opens this many identical trades (same stake, TP, SL and trailing stop each)
-TRADE_MULTIPLIER      = 2
-TRADE_MAX_LOSSES      = 5
-MAX_STAKE             = 7       # the martingale stake never goes above this (ladder: 1, 2, 4, 7, 7, ...)
-SYMBOL_MULTIPLIER    = {                            # multiplier used for each symbol (MULTUP / MULTDOWN)
-    "cryBTCUSD": 100,
-    "cryETHUSD": 100,
+DERIV_APP_ID          = _env("DERIV_APP_ID", "DERIV_APPID", "APP_ID")
+DERIV_DEMO_TOKEN      = _env("DERIV_PAT", "DERIV_TOKEN", "DERIV_API_TOKEN", "DERIV_DEMO_TOKEN")  # DEMO Personal Access Token (trade scope)
+DERIV_DEMO_ACCOUNT_ID = _env("DERIV_ACCOUNT_ID", "DERIV_DEMO_ACCOUNT_ID")   # optional: empty = find the DEMO account automatically
+BASE_STAKE            = 0.35
+EXPIRY_MINUTES        = 4         # every trade is an EXPIRYRANGE contract that runs for exactly this many minutes, then settles by itself (no take profit, no stop loss)
+# EXPIRYRANGE barriers, one pair per symbol AND per signal direction. "high" = upper barrier, "low" = lower barrier.
+# A value with + or - is a distance from the entry price; a plain number would be an absolute price.
+# A symbol / direction with NO entry here places NO trade (the console says: no barriers set for <symbol> <direction>).
+EXPIRY_BARRIERS = {
+    "1HZ100V": {"SELL": {"high": "+2",       "low": "-14"},     "BUY": {"high": "+14",     "low": "-2"}},
+    "1HZ10V":  {"SELL": {"high": "+0.85",    "low": "-14"},     "BUY": {"high": "+14",     "low": "-0.85"}},
+    "1HZ15V":  {"SELL": {"high": "+2.5",     "low": "-12"},     "BUY": {"high": "+12",     "low": "-2.5"}},
+    "1HZ25V":  {"SELL": {"high": "+382.80",  "low": "-850"},    "BUY": {"high": "+850",    "low": "-382.80"}},
+    "1HZ30V":  {"SELL": {"high": "+3.5",     "low": "-7.5"},    "BUY": {"high": "+7.5",    "low": "-3.5"}},
+    "1HZ50V":  {"SELL": {"high": "+203.59",  "low": "-430"},    "BUY": {"high": "+430",    "low": "-203.59"}},
+    "1HZ75V":  {"SELL": {"high": "+3.40",    "low": "-7"},      "BUY": {"high": "+7",      "low": "-3.40"}},
+    "1HZ90V":  {"SELL": {"high": "+40.073",  "low": "-85"},     "BUY": {"high": "+85",     "low": "-40.073"}},
+    "R_10":    {"SELL": {"high": "+0.9",     "low": "-1.5"},    "BUY": {"high": "+1.5",    "low": "-0.9"}},
+    "R_100":   {"SELL": {"high": "+0.80",    "low": "-1.7"},    "BUY": {"high": "+1.7",    "low": "-0.80"}},
+    "R_25":    {"SELL": {"high": "+1.260",   "low": "-2.5"},    "BUY": {"high": "+2.5",    "low": "-1.260"}},
+    "R_50":    {"SELL": {"high": "+0.0676",  "low": "-0.14"},   "BUY": {"high": "+0.14",   "low": "-0.0676"}},
+    "R_75":    {"SELL": {"high": "+50.1161", "low": "-110"},    "BUY": {"high": "+110",    "low": "-50.1161"}},
 }
+MAX_OPEN_TRADES       = 10        # at most this many trades open at the same time, across all symbols (counts every trade, not every symbol)
+TRADES_PER_SIGNAL     = 1         # every confirmed signal opens only this many trades (1 = a single trade per signal)
+TRADE_MULTIPLIER      = 2         # martingale factor: the stake is multiplied by this after a LOSS (not a contract multiplier)
+TRADE_MAX_LOSSES      = 5
+MAX_STAKE             = 7       # the martingale stake never goes above this (ladder: 0.35, 0.70, 1.40, 2.80, 5.60)
 TRADE_CURRENCY        = "USD"
 TRADE_SYMBOL_MAP      = {}                           # optional rename, e.g. {"1HZ10V": "R_10"}
 TRADES_CSV            = "trades_log.csv"
 
 if TRADING_ENABLED and (not DERIV_DEMO_TOKEN or not DERIV_APP_ID):
     TRADING_ENABLED = False
-    print("⚠ DERIV_PAT / DERIV_APP_ID not set — auto-trading is OFF (signals only).")
+    print("⚠⚠ AUTO-TRADING IS OFF — DERIV_APP_ID and/or DERIV_PAT not found anywhere (environment or .env).")
+    print("    Add them to a file named .env next to this script:")
+    print("        DERIV_APP_ID=your_new_api_app_id")
+    print("        DERIV_PAT=your_demo_personal_access_token_with_trade_scope")
+    print("    (also accepted: DERIV_TOKEN / DERIV_API_TOKEN, DERIV_ACCOUNT_ID)")
+else:
+    print(f"✓ AUTO-TRADING ARMED — Deriv DEMO, app ID {DERIV_APP_ID}, token found, "
+          f"account {DERIV_DEMO_ACCOUNT_ID or 'auto-detect'}")
 
 try:
     import trade_sync          # trades -> "Recent Trade History" on the website (reporting only)
@@ -3213,10 +3300,10 @@ except Exception as _e:
 # ---- trading engine: safety settings ----
 PENDING_TIMEOUT_SECONDS = 30     # a buy with no reply after this long is checked on the portfolio, then its symbol is released
 TIMED_OUT_HOLD_SECONDS  = 60     # a timed-out buy keeps its symbol blocked this long (a slow reply must not cause a second order)
-SIGNAL_EXPIRE_SECONDS   = 20     # a queued entry older than this is dropped (about one 7-tick candle)
+SIGNAL_EXPIRE_SECONDS   = 300    # a queued entry keeps retrying for this long before it is given up (5 minutes)
 TRADE_PING_SECONDS      = 30     # application ping on the trading socket (Deriv asks for one every 30-60 s)
 TRADE_IDLE_SECONDS      = 90     # no message from the trading socket for this long = dead, reconnect
-CLOSE_ON_EXIT           = False  # False: EXIT / INVALID are logged and the open trade keeps its take profit / stop loss.
+CLOSE_ON_EXIT           = False  # False: EXIT / INVALID are logged and the open trade runs to its expiry.
                                  # True : an EXIT closes the open trade on that symbol at market.
 
 _trade_queue        = queue.Queue()
@@ -3230,12 +3317,16 @@ _contract_sym       = {}                    # contract_id -> symbol (open contra
 _contract_info      = {}                    # contract_id -> {'direction', 'stake', 'mult'}
 _close_why          = {}                    # contract_id -> why the script closed it
 _closing            = set()                 # contract_ids we already asked Deriv to sell
-_peak_pl            = {}                    # contract_id -> highest running profit seen (for the trailing stop)
+_peak_pl            = {}                    # (not used any more: the trailing stop was removed)
 _trade_conn         = {'ws': None, 'ok': False, 'req': 0, 'last_msg': 0.0, 'retry_at': 0.0}
 _waiting            = []                    # entries waiting to be placed: [base, direction, tries, last_reason, born]
 _waiting_lock       = threading.Lock()
 _batch              = {}                    # symbol -> {'born', 'stake', 'placed', 'closed', 'profit'}  the batch currently being traded
 _batch_lock         = threading.Lock()
+
+
+def _is_trade_symbol(sym):
+    return sym in [x['symbol'] for x in TRADING_SYMBOLS]
 
 
 def _tstate(sym):
@@ -3314,6 +3405,10 @@ def _batch_try_finish(sym):
         print(f"[{get_ts()}] TRADING: BATCH {result} {sym} - {b['closed']} trade(s) closed, total {total:+.2f}, "
               f"next stake {_next_stake(sym):.2f} per trade")
         _log_trade([_fmt_t(datetime.now()), sym, "BATCH", result, f"{total:.2f}", f"{_next_stake(sym):.2f}"])
+        send_telegram(
+            f"{'✅' if total > 0 else '❌'} <b>TRADE BATCH {'WIN' if total > 0 else 'LOSS'} — {sym}</b>\n"
+            f"{b['closed']} trade(s) closed · total {total:+.2f} USD · next stake ${_next_stake(sym):.2f} per trade\n"
+            f"Time: {get_dt()}")
 
 
 def _persist_losses():
@@ -3336,14 +3431,14 @@ def _load_martingale_state():
         print(f"[{get_ts()}] [trades] could not read the saved martingale state - starting from the base stake")
         return
     for sym, n in saved.items():
-        if sym in SYMBOL_MULTIPLIER:
+        if _is_trade_symbol(sym):
             _tstate(sym)['losses'] = max(0, min(TRADE_MAX_LOSSES - 1, int(n)))
     shown = {s: v for s, v in saved.items() if v}
     print(f"[{get_ts()}] [trades] martingale restored from the last run: {shown or 'all at base stake'}")
 
 
 def trade_signal(base_symbol, direction):
-    """Queues an entry. Only called when a 7-tick candle has CLOSED with the signal still on it (see _confirm_entry)."""
+    """Queues an entry. Called the moment a 7-tick BUY/SELL fires while a same-direction 1-min signal is active."""
     born = time.time()                     # the same value on every entry of this signal = the batch id
     with _waiting_lock:
         for _ in range(max(1, int(TRADES_PER_SIGNAL))):
@@ -3429,13 +3524,13 @@ def _adopt_contract(c):
     cid = c.get("contract_id")
     sym = c.get("underlying_symbol") or c.get("symbol")
     ctype = c.get("contract_type")
-    if cid is None or ctype not in ("MULTUP", "MULTDOWN") or sym not in SYMBOL_MULTIPLIER:
+    if cid is None or ctype != "EXPIRYRANGE" or not _is_trade_symbol(sym):
         return False
     if cid in _contract_sym:
         return False
-    direction = "BUY" if ctype == "MULTUP" else "SELL"
+    direction = "RANGE"          # EXPIRYRANGE has no direction
     stake = float(c.get("buy_price") or 0)
-    mult = SYMBOL_MULTIPLIER.get(sym)
+    mult = 1
     _contract_sym[cid] = sym
     _contract_info[cid] = {'direction': direction, 'stake': stake, 'mult': mult}
     print(f"[{get_ts()}] TRADING: tracking open contract {cid} {sym} {direction} stake {stake:.2f} (found on the portfolio)")
@@ -3481,6 +3576,14 @@ def _handle_trade_msg(msg):
         reason = msg["error"].get("message")
         if info is not None:
             sym, direction, stake, base, tries, born = info
+            if _barrier_rejected(reason):
+                # a barrier problem will not fix itself on a retry: report it now and stop
+                _trade_pending.pop(req, None)
+                _pending_t.pop(req, None)
+                print(f"[{get_ts()}] TRADING: BARRIER REJECTED {sym} {direction}: {reason}")
+                _tg_barrier_rejected(sym, direction, reason)
+                _batch_try_finish(sym)
+                return
             if tries < 3:
                 with _waiting_lock:
                     _waiting.insert(0, [base, direction, tries + 1, "", born])
@@ -3491,11 +3594,19 @@ def _handle_trade_msg(msg):
                 _trade_pending.pop(req, None)
                 _pending_t.pop(req, None)
                 print(f"[{get_ts()}] TRADING: FAILED {sym} {direction} after 4 attempts: {reason}")
+                send_telegram(
+                    f"🚫 <b>TRADE FAILED — {sym} {direction}</b>\n"
+                    f"Deriv refused the order after 4 attempts:\n<code>{reason}</code>\n"
+                    f"Check DERIV_APP_ID / DERIV_PAT (trade scope, new API app ID) and the DEMO balance.\n"
+                    f"Time: {get_dt()}")
                 _batch_try_finish(sym)
             return
         _pending_t.pop(req, None)
-        if _timed_out.pop(req, None) is not None:
+        _to = _timed_out.pop(req, None)
+        if _to is not None:
             print(f"[{get_ts()}] TRADING: a timed-out buy was rejected ({reason}) - no trade was placed")
+            if _barrier_rejected(reason):
+                _tg_barrier_rejected(_to[0][0], _to[0][1], reason)
             return
         print(f"[{get_ts()}] TRADING: error: {reason}")
         return
@@ -3514,10 +3625,19 @@ def _handle_trade_msg(msg):
         if cid in _contract_sym:
             return                               # already adopted from the portfolio
         _contract_sym[cid] = sym
-        mult_ = SYMBOL_MULTIPLIER.get(sym)
+        mult_ = 1
         _contract_info[cid] = {'direction': direction, 'stake': stake, 'mult': mult_, 'batch': born}
-        print(f"[{get_ts()}] TRADING: OPENED {direction} ({'MULTUP' if direction == 'BUY' else 'MULTDOWN'}) "
-              f"{sym} stake {stake:.2f} x{mult_} contract {cid}")
+        print(f"[{get_ts()}] TRADING: OPENED EXPIRYRANGE (signal {direction}) "
+              f"{sym} stake {stake:.2f} expires in {EXPIRY_MINUTES} min, contract {cid}")
+        with _batch_lock:
+            _b = _batch.get(sym)
+            if _b is not None and _b.get('born') == born and not _b.get('notified'):
+                _b['notified'] = True
+                send_telegram(
+                    f"🟢 <b>TRADE PLACED — {sym} {direction}</b>\n"
+                    f"Deriv acknowledged the order (contract {cid}, stake ${stake:.2f}).\n"
+                    f"Up to {TRADES_PER_SIGNAL} contract(s) · expires in {EXPIRY_MINUTES} min.\n"
+                    f"Time: {get_dt()}")
         if trade_sync:
             try:
                 trade_sync.trade_opened(cid, sym, get_symbol_name(sym), direction, stake, mult_)
@@ -3536,7 +3656,7 @@ def _handle_trade_msg(msg):
             sym = _contract_sym.pop(cid)
             profit = float(poc.get("profit", 0))
             info_ = _contract_info.pop(cid, {})
-            why_ = _close_why.pop(cid, None) or ("take profit" if profit > 0 else "stop loss")
+            why_ = _close_why.pop(cid, None) or f"expired after {EXPIRY_MINUTES} min"
             if trade_sync:
                 try:
                     trade_sync.trade_closed(cid, sym, get_symbol_name(sym), info_.get('direction', '?'),
@@ -3568,29 +3688,7 @@ def _handle_trade_msg(msg):
             return
         if cid in _closing:
             return
-        bid, buy = poc.get("bid_price"), poc.get("buy_price")
-        if bid is not None and buy is not None:
-            running_pl = float(bid) - float(buy)
-            peak = max(_peak_pl.get(cid, running_pl), running_pl)
-            _peak_pl[cid] = peak
-            trail_hit = (TRAIL_ENABLED and peak >= TRAIL_ARM_AT and running_pl < TAKE_PROFIT
-                         and running_pl <= peak - TRAIL_GIVEBACK)
-            if running_pl >= TAKE_PROFIT or running_pl <= -STOP_LOSS or trail_hit:
-                if running_pl >= TAKE_PROFIT:
-                    why = "TAKE PROFIT"
-                elif running_pl <= -STOP_LOSS:
-                    why = "STOP LOSS"
-                else:
-                    why = f"TRAILING STOP (peak {peak:+.2f})"
-                _closing.add(cid)
-                _close_why[cid] = why
-                print(f"[{get_ts()}] TRADING: {why} on {_contract_sym[cid]} contract {cid} "
-                      f"at {running_pl:+.2f} - closing at market")
-                try:
-                    _trade_send({"sell": cid, "price": 0, "req_id": _next_req()})
-                except Exception as e:
-                    _closing.discard(cid)
-                    print(f"[{get_ts()}] TRADING: could not send the close for {cid}: {e}")
+        # no take profit / stop loss / trailing stop: the contract simply runs to its expiry
 
 
 def _log_trade(row):
@@ -3602,11 +3700,30 @@ def _log_trade(row):
         w.writerow(row)
 
 
+def _barrier_rejected(reason):
+    """True when Deriv's refusal message is about the barriers (too wide, too narrow, wrong format...)."""
+    return "barrier" in str(reason or "").lower()
+
+
+def _tg_barrier_rejected(sym, direction, reason):
+    """Telegram alert: Deriv refused a trade because of its barriers."""
+    _b = EXPIRY_BARRIERS.get(sym, {}).get(direction) or {}
+    send_telegram(
+        f"🚫 <b>TRADE REJECTED (BARRIER) — {sym} {direction}</b>\n"
+        f"Deriv refused the EXPIRYRANGE order:\n<code>{reason}</code>\n"
+        f"Barriers sent: high {_b.get('high')} / low {_b.get('low')}\n"
+        f"No trade was opened for this signal.\n"
+        f"Time: {get_dt()}")
+
+
 def _place_trade(base, direction, tries=0, born=None):
     """Returns (True, '') if the order was sent, or (False, reason) if it must wait."""
     sym = TRADE_SYMBOL_MAP.get(base, base)
-    if sym not in SYMBOL_MULTIPLIER:
-        return False, f"no multiplier set for {sym} in SYMBOL_MULTIPLIER"
+    if not _is_trade_symbol(sym):
+        return False, f"{sym} is not in TRADING_SYMBOLS"
+    _bar = EXPIRY_BARRIERS.get(sym, {}).get(direction)
+    if not _bar or not _bar.get("high") or not _bar.get("low"):
+        return False, f"no barriers set for {sym} {direction} in EXPIRY_BARRIERS"
     if born is None:
         born = time.time()
     b = _batch.get(sym)
@@ -3623,7 +3740,6 @@ def _place_trade(base, direction, tries=0, born=None):
         _ensure_trade_conn()
     except Exception as e:
         return False, f"trading connection failed ({type(e).__name__}: {e})"
-    multiplier = SYMBOL_MULTIPLIER[sym]
     with _batch_lock:
         b = _batch.get(sym)
         if b is None:
@@ -3640,11 +3756,13 @@ def _place_trade(base, direction, tries=0, born=None):
             "parameters": {
                 "amount": stake,
                 "basis": "stake",
-                "contract_type": "MULTUP" if direction == "BUY" else "MULTDOWN",
+                "contract_type": "EXPIRYRANGE",               # Ends Between: wins if the price at expiry is between the barriers
+                "barrier":  str(_bar["high"]),                # upper barrier
+                "barrier2": str(_bar["low"]),                 # lower barrier
                 "currency": TRADE_CURRENCY,
-                "multiplier": multiplier,
+                "duration": EXPIRY_MINUTES,
+                "duration_unit": "m",
                 "underlying_symbol": sym,
-                "limit_order": {"take_profit": TAKE_PROFIT, "stop_loss": STOP_LOSS},
             },
         })
     except Exception as e:
@@ -3676,6 +3794,12 @@ def _trade_worker():
                     if item in _waiting:
                         _waiting.remove(item)
                 print(f"[{get_ts()}] TRADING: {sym} {direction} entry EXPIRED after {SIGNAL_EXPIRE_SECONDS}s - not placed")
+                send_telegram(
+                    f"⚠️ <b>TRADE SKIPPED — {sym} {direction}</b>\n"
+                    f"The order could not be placed within {SIGNAL_EXPIRE_SECONDS}s.\n"
+                    f"Reason it kept waiting: {item[3] or 'trading socket unreachable'}\n"
+                    f"No trade was opened for this signal - check the console.\n"
+                    f"Time: {get_dt()}")
                 _batch_try_finish(sym)
                 continue
             if sym in blocked:
@@ -3760,7 +3884,7 @@ def _strategy_exit(base, kind):
     if not cids:
         return
     if not CLOSE_ON_EXIT:
-        print(f"[{get_ts()}] TRADING: {kind} on {base} - {len(cids)} contract(s) kept open (take profit / stop loss still active)")
+        print(f"[{get_ts()}] TRADING: {kind} on {base} - {len(cids)} contract(s) kept open (runs to its expiry)")
         return
     for cid in cids:
         _closing.add(cid)
@@ -3773,21 +3897,6 @@ def _strategy_exit(base, kind):
             _close_why.pop(cid, None)
             print(f"[{get_ts()}] TRADING: could not close {cid}: {e}")
 
-
-def _confirm_entry(symbol, sd, c, last):
-    """Called when a 7-tick candle CLOSES. A BUY/SELL seen earlier on this candle is placed only if the closed candle still shows it."""
-    cand = sd.pop('entry_candidate', None)
-    if cand is None or cand['open_time'] != c['open_time']:
-        return
-    if last['fire'] != cand['kind']:
-        print(f"[{get_ts()}] [{symbol}] {cand['kind']} NOT placed - the candle closed without it (lines repainted)")
-        return
-    if DUAL_TIME_FRAME and HTF_HARD_ENFORCE and not _htf_allows_entry(symbol, cand['kind'], c, cand['ts']):
-        print(f"[{get_ts()}] [{symbol}] {cand['kind']} NOT placed - the 1-min signal is no longer active")
-        return
-    if TRADING_ENABLED:
-        trade_signal(symbol[:-len(T5)], cand['kind'])
-        print(f"[{get_ts()}] [{symbol}] {cand['kind']} CONFIRMED at candle close - order queued")
 
 
 def _diag_loop():
@@ -3826,19 +3935,25 @@ if __name__ == "__main__":
     print(f"  Endpoint    : {WS_URL}")
     print(f"  Symbols     : {len(monitored_symbols())}")
     print(f"  Indicator   : MT5-exact (repainting included), IntBB({BB_PERIOD},{BB_DEVIATION}) on {'SIGNAL' if BB_ON_SIGNAL else 'MAP'},"
-          f"  ExtBB({EXT_BB_PERIOD},{EXT_BB_DEVIATION}) on price")
+          f"  no external BB (removed from both series)")
     print(f"  Signals: the {HTF_LABEL} series is judged when its candle closes; the {TICKS_PER_CANDLE_2}-tick series is judged on every tick of the forming candle and again when it closes;")
     print("  later you are told if a signal was REPAINTED AWAY or CONFIRMED.")
     print(f"  Times shown : UTC{TIME_OFFSET_HOURS:+d}h   Logs: ./{LOG_DIR}/")
     print(f"  Diagnostics : ./{LOG_DIR}/<symbol>_signal_diagnostic.csv  (candles where a signal fired, EXITED or was IGNORED, plus rejected setups; <symbol>_5t_... is the 5-tick series; both downloadable from the dashboard)")
-    print(f"  {HTF_LABEL} BUY  : MAP & SIGNAL both below IntBB lower, MAP curves up (>={MIN_EXCURSION_DEPTH_FRAC:.0%} band width), both back in, MAP rising  (no external BB on the {HTF_LABEL})")
-    print(f"  {HTF_LABEL} SELL : MAP & SIGNAL both above IntBB upper, MAP curves down (>={MIN_EXCURSION_DEPTH_FRAC:.0%} band width), both back in, MAP falling  (no external BB on the {HTF_LABEL})")
-    print(f"  {TICKS_PER_CANDLE_2}-tick BUY/SELL : same, plus the external BB filter: candle HIGH above ExtBB upper (BUY) / candle LOW below ExtBB lower (SELL) - the close itself is irrelevant")
+    print(f"  {HTF_LABEL} BUY  : MAP & SIGNAL both below IntBB lower, MAP curves up (>={MIN_EXCURSION_DEPTH_FRAC:.0%} band width), both back in, MAP rising")
+    print(f"  {HTF_LABEL} SELL : MAP & SIGNAL both above IntBB upper, MAP curves down (>={MIN_EXCURSION_DEPTH_FRAC:.0%} band width), both back in, MAP falling")
+    print(f"  {TICKS_PER_CANDLE_2}-tick BUY/SELL : same rules as the {HTF_LABEL} (no external BB), entered only while a same-direction {HTF_LABEL} signal is active")
     print("  EXIT : BUY  -> MAP/SIGNAL cross while both above the upper band")
     print("         SELL -> MAP/SIGNAL cross while both below the lower band")
     print("=" * 70 + "\n")
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         print("  ⚠ Telegram not configured — alerts are printed only\n")
+    elif os.environ.get("GITHUB_ACTIONS") != "true":
+        send_telegram(
+            f"🚀 <b>XERO BOT STARTED</b>\n"
+            f"Auto-trading : {'✅ ON — Deriv DEMO (app ' + str(DERIV_APP_ID) + ')' if TRADING_ENABLED else '⚠ OFF — DERIV_APP_ID / DERIV_PAT missing'}\n"
+            f"Repaint tracking : {'ON' if REPAINT_TRACKING else 'OFF — signals are final at candle close'}\n"
+            f"Time: {get_dt()}")
 
     if trade_sync and TRADING_ENABLED:
         trade_sync.init()                      # trades -> website (needs the Firebase key; otherwise just logs a warning)
